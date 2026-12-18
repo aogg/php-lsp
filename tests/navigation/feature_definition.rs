@@ -1936,3 +1936,54 @@ async fn implementation_after_emoji_uses_utf16_columns() {
     let resp = s.implementation("main.php", 1, 12).await;
     expect!["main.php:2:15-2:21"].assert_eq(&render_locations(&resp, &s.uri("")));
 }
+
+// --- dynamic `new $var` class-operand definition ---
+
+/// `new $cls()` where `$cls = 'App\Farewell'` names a class in another
+/// workspace file: the string candidate must resolve to that file's class
+/// declaration. The candidate is used verbatim (PHP applies no name
+/// resolution to runtime class-name strings) — re-resolving it through the
+/// file's namespace used to double the prefix (`App\App\Farewell`) and the
+/// jump died in every fallback.
+#[tokio::test]
+async fn dynamic_new_string_candidate_resolves_cross_file() {
+    let mut s = TestServer::with_fixture("phplsp-fixture").await;
+    s.wait_for_index_ready().await;
+    let script = std::fs::read_to_string("tests/fixtures/phplsp-fixture/src/Script.php").unwrap();
+    let out = s
+        .check_definition(&script.replace("new $cls();", "new $c$0ls();"))
+        .await;
+    expect!["src/Farewell.php:4:6-4:14"].assert_eq(&out);
+}
+
+/// The bare-candidate path keeps namespace/import resolution: `new $w()`
+/// with `$w = 'Welcomer'` (no `\\` in the string) resolves through the
+/// file's namespace to the same-file class.
+#[tokio::test]
+async fn dynamic_new_bare_candidate_keeps_namespace_resolution() {
+    let mut s = TestServer::with_fixture("phplsp-fixture").await;
+    s.wait_for_index_ready().await;
+    let out = s
+        .check_definition(
+            r#"<?php
+namespace App;
+
+class Welcomer
+{
+    public function hello(string $name): string
+    {
+        return 'hello ' . $name;
+    }
+}
+
+function run(): string
+{
+    $w = 'Welcomer';
+    // cursor inside the operand so the dynamic-`new` branch fires
+    return (new $0$w())->hello('a');
+}
+"#,
+        )
+        .await;
+    expect!["main.php:3:6-3:14"].assert_eq(&out);
+}

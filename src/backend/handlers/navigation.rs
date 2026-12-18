@@ -106,6 +106,63 @@ impl Backend {
                     .flatten();
                 return Ok(located.map(GotoDefinitionResponse::Scalar));
             }
+            // Dynamic constructors (`new $var`, `new $$var`, `new ${expr}`):
+            // mir has no single type to resolve for a variable class operand,
+            // so the answer becomes a *set* of same-file assignment candidates
+            // instead of one guessed class. Runs before the mir channel,
+            // which for a `$var` operand would otherwise fall through to the
+            // variable-assignment jump and hide the class candidates
+            // entirely.
+            if let Some(target) =
+                crate::navigation::dynamic_new::dynamic_new_target_at(&doc, position)
+            {
+                let raw_candidates = match &target {
+                    crate::navigation::dynamic_new::DynamicNewTarget::Variable(var) => {
+                        crate::navigation::dynamic_new::candidate_class_names(&doc, position, var)
+                    }
+                    crate::navigation::dynamic_new::DynamicNewTarget::Literal(name) => {
+                        vec![name.clone()]
+                    }
+                };
+                if raw_candidates.is_empty() {
+                    // Zero candidates — return nothing rather than guessing a
+                    // single class: the variable may be assigned from a
+                    // function call, a parameter, or another file entirely.
+                    return Ok(None);
+                }
+                let imports = crate::navigation::references::collect_class_imports(&doc);
+                let mut locations: Vec<Location> = Vec::new();
+                for name in raw_candidates {
+                    // A string-literal candidate is a class name as written:
+                    // PHP uses a runtime string verbatim, so an FQ candidate
+                    // (`'App\Farewell'`) must not be re-resolved against the
+                    // file's imports/namespace — that would double the
+                    // namespace (`App\App\Farewell`). Only bare candidates
+                    // go through the file's namespace/imports.
+                    let fqn = if name.contains('\\') {
+                        name.clone()
+                    } else {
+                        crate::navigation::moniker::resolve_fqn(&doc, &name, &imports)
+                    };
+                    if let Some(loc) = self
+                        .class_fqn_goto_location(fqn.trim_start_matches('\\'), &doc, uri)
+                        .await
+                        && !locations
+                            .iter()
+                            .any(|existing| existing.uri == loc.uri && existing.range == loc.range)
+                    {
+                        locations.push(loc);
+                    }
+                }
+                if locations.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(if locations.len() == 1 {
+                    GotoDefinitionResponse::Scalar(locations.remove(0))
+                } else {
+                    GotoDefinitionResponse::Array(locations)
+                }));
+            }
             if let Some(offset) = crate::text::word_range_at(&source, position)
                 .map(|range| doc.view().byte_of_position(range.start))
             {
@@ -1242,6 +1299,34 @@ impl Backend {
         exact
     }
 
+    /// Resolve an already-qualified class FQN to its declaration location:
+    /// workspace index (O(1) FQN lookup) → same-file AST match → PSR-4 map.
+    /// Shared by the dynamic-`new` candidate list and the `class_alias`
+    /// fallback.
+    async fn class_fqn_goto_location(
+        &self,
+        fqn: &str,
+        doc: &crate::document::ast::ParsedDoc,
+        uri: &Uri,
+    ) -> Option<Location> {
+        let short = fqn_short_name(fqn);
+        let ws = self.docs.get_workspace_index_salsa();
+        if let Some((cls_uri, cls)) = self
+            .docs
+            .class_ref_by_fqn(&ws, fqn)
+            .and_then(|class_ref| ws.at(class_ref))
+        {
+            return Some(class_index_location(cls_uri, cls, short));
+        }
+        if let Some(range) = crate::navigation::definition::find_declaration_range(doc, short) {
+            return Some(Location {
+                uri: uri.clone(),
+                range,
+            });
+        }
+        self.psr4_goto(fqn).await
+    }
+
     pub(crate) async fn handle_linked_editing_range(
         &self,
         params: LinkedEditingRangeParams,
@@ -1339,6 +1424,28 @@ fn expand_alias_prefix(word: &str, imports: &std::collections::HashMap<String, S
         return format!("{}\\{}", ns_prefix, rest);
     }
     word.to_string()
+}
+
+/// The class name's range from its index row — `start_line` + `name_char`
+/// are both precomputed by `FileIndex`, so no doc parse is needed.
+fn class_index_location(
+    uri: &Uri,
+    cls: &crate::index::file_index::ClassDef,
+    short: &str,
+) -> Location {
+    Location {
+        uri: uri.clone(),
+        range: Range {
+            start: Position {
+                line: cls.start_line,
+                character: cls.name_char,
+            },
+            end: Position {
+                line: cls.start_line,
+                character: cls.name_char + utf16_code_units(short),
+            },
+        },
+    }
 }
 
 /// Resolve a `parent::__construct()` call site to the FQN of the class named

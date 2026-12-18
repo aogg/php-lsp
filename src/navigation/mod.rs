@@ -1,6 +1,7 @@
 pub mod call_hierarchy;
 pub mod declaration;
 pub mod definition;
+pub mod dynamic_new;
 pub mod mir_definition;
 pub mod moniker;
 #[cfg(not(target_family = "wasm"))]
