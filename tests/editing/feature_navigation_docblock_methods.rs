@@ -643,6 +643,7 @@ namespace think;
 class MixName
 {
     public static function mixinName(): void {}
+    public static function onlyInMixin(): void {}
 }
 "#;
 
@@ -670,11 +671,14 @@ abstract class Host implements NameInterface
 }
 "#;
 
-/// Real methods reached through trait use, `implements`, and `@mixin` all
-/// take priority over the host's same-named `@method` tags.
+/// Real PHP declarations reached through `extends`, trait use and
+/// `implements` take priority over the host's same-named `@method` tags.
+/// `@mixin` is PHPDoc virtual forwarding, NOT a real declaration: when the
+/// same name is both on `@mixin` and `@method` the `@method` tag wins, while
+/// a mixin-only method keeps resolving to the mixin's real declaration.
 #[tokio::test]
-async fn trait_interface_and_mixin_real_methods_win_over_docblock_methods() {
-    let caller = "<?php\nnamespace app;\n\nuse think\\Host;\n\nHost::traitName();\nHost::interfaceName();\nHost::mixinName();\n";
+async fn real_php_methods_win_over_docblock_methods_and_mixin_methods_coexist() {
+    let caller = "<?php\nnamespace app;\n\nuse think\\Host;\n\nHost::traitName();\nHost::interfaceName();\nHost::mixinName();\nHost::onlyInMixin();\n";
     let (_dir, mut server) = setup(&[
         ("TraitName.php", TRAIT_NAME_PHP),
         ("MixName.php", MIXIN_NAME_PHP),
@@ -686,6 +690,7 @@ async fn trait_interface_and_mixin_real_methods_win_over_docblock_methods() {
     server.open("Host.php", HOST_PHP).await;
     server.open("caller.php", caller).await;
 
+    // Real methods from trait use and an implemented interface still win.
     let (line, ch) = pos_at(caller, "Host::traitName", 6);
     assert_def_and_decl(
         &mut server,
@@ -704,9 +709,19 @@ async fn trait_interface_and_mixin_real_methods_win_over_docblock_methods() {
         "NameInterface.php:5:27-5:40",
     )
     .await;
-    let (line, ch) = pos_at(caller, "Host::mixinName", 6);
-    assert_def_and_decl(&mut server, "caller.php", line, ch, "MixName.php:5:27-5:36").await;
 
+    // `mixinName` is declared by both `@mixin MixName` and `@method` on Host:
+    // `@mixin` must not steal it — the call and the tag self-target Host's tag.
+    let (line, ch) = pos_at(caller, "Host::mixinName", 6);
+    assert_def_and_decl(&mut server, "caller.php", line, ch, "Host.php:6:23-6:32").await;
+    assert_def_and_decl(&mut server, "Host.php", 6, 23, "Host.php:6:23-6:32").await;
+
+    // A method only reachable through `@mixin` (no `@method` tag) still
+    // resolves through the ordinary mixin/member pipeline.
+    let (line, ch) = pos_at(caller, "Host::onlyInMixin", 6);
+    assert_def_and_decl(&mut server, "caller.php", line, ch, "MixName.php:6:27-6:38").await;
+
+    // Real declarations also win from the tag cursor itself.
     assert_def_and_decl(&mut server, "Host.php", 4, 23, "TraitName.php:5:27-5:36").await;
     assert_def_and_decl(
         &mut server,
@@ -716,7 +731,37 @@ async fn trait_interface_and_mixin_real_methods_win_over_docblock_methods() {
         "NameInterface.php:5:27-5:40",
     )
     .await;
-    assert_def_and_decl(&mut server, "Host.php", 6, 23, "MixName.php:5:27-5:36").await;
+
+    // The coexisting `@method mixinName` still owns virtual references: the
+    // tag's Show Usages covers the Host::mixinName call and nothing else.
+    let refs_no_decl = server.references("Host.php", 6, 23, false).await;
+    assert!(
+        refs_no_decl["error"].is_null(),
+        "refs errored: {refs_no_decl:?}"
+    );
+    assert_eq!(
+        render_locations(&refs_no_decl, &server.uri("")),
+        "caller.php:7:6-7:15"
+    );
+    let refs_with_decl = server.references("Host.php", 6, 23, true).await;
+    assert!(
+        refs_with_decl["error"].is_null(),
+        "refs errored: {refs_with_decl:?}"
+    );
+    assert_eq!(
+        render_locations(&refs_with_decl, &server.uri("")),
+        "Host.php:6:23-6:32\ncaller.php:7:6-7:15"
+    );
+    let (line, ch) = pos_at(caller, "Host::mixinName", "Host::".len());
+    let usage_refs = server.references("caller.php", line, ch, true).await;
+    assert!(
+        usage_refs["error"].is_null(),
+        "refs errored: {usage_refs:?}"
+    );
+    assert_eq!(
+        render_locations(&usage_refs, &server.uri("")),
+        "Host.php:6:23-6:32\ncaller.php:7:6-7:15"
+    );
 }
 
 /// Non-call `Class::name` and a dynamic member-expression receiver
@@ -736,4 +781,452 @@ async fn non_call_and_dynamic_member_receivers_are_not_virtual_calls() {
 
     let (line, ch) = pos_at(caller, "foo::bar", 5);
     assert_def_and_decl_none(&mut server, "caller.php", line, ch).await;
+}
+
+const TRAIT_QUERY_PHP: &str = r#"<?php
+namespace think\Db;
+
+class Query
+{
+    public static function where(): void {}
+    public static function otherMixin(): void {}
+}
+"#;
+
+const TRAIT_ARR_PHP: &str = r#"<?php
+namespace think;
+
+class Arr
+{
+    public static function where(): void {}
+}
+"#;
+
+const TRAIT_DOCBAR_PHP: &str = r#"<?php
+namespace app\common\traits\model;
+
+/**
+ * @method static $this|\think\Db\Query where(mixed $field)
+ * @mixin \think\Db\Query
+ */
+trait DocBaseModelTrait
+{
+}
+"#;
+
+const TRAIT_MODEL_PHP: &str = r#"<?php
+namespace think;
+
+use app\common\traits\model\DocBaseModelTrait;
+
+class Model
+{
+    use DocBaseModelTrait;
+}
+"#;
+
+const TRAIT_ORDER_PHP: &str = r#"<?php
+namespace think;
+
+class Order extends Model
+{
+}
+"#;
+
+const TRAIT_ORDER_MODEL_PHP: &str = r#"<?php
+namespace app;
+
+use think\Order;
+
+class OrderModel extends Order
+{
+}
+"#;
+
+const TRAIT_DIRECT_PHP: &str = r#"<?php
+namespace app;
+
+use app\common\traits\model\DocBaseModelTrait;
+
+class DirectConsumer
+{
+    use DocBaseModelTrait;
+}
+"#;
+
+const TRAIT_DIRECT_CHILD_PHP: &str = r#"<?php
+namespace app;
+
+class DirectChild extends DirectConsumer
+{
+}
+"#;
+
+const TRAIT_OTHER_CONSUMER_PHP: &str = r#"<?php
+namespace app;
+
+use app\common\traits\model\DocBaseModelTrait;
+
+class OtherConsumer
+{
+    use DocBaseModelTrait;
+}
+"#;
+
+/// Trait `@method` + `@mixin` scenario (DocBaseModelTrait / Model / Order):
+/// the trait's `@method where` is indexed, found through class -> parent ->
+/// trait chains, and every static call site (subclasses, direct trait users,
+/// and a direct trait call) resolves to the exact tag token — never to the
+/// `@mixin \think\Db\Query::where` or an unrelated `Arr::where`. References
+/// from the tag cursor and from a call cursor cover the same call-site set.
+#[tokio::test]
+async fn trait_docblock_method_resolves_and_collects_all_consumer_call_sites() {
+    let mixin_calls = r#"<?php
+namespace app\test;
+
+use app\OrderModel;
+use app\DirectConsumer;
+
+OrderModel::otherMixin();
+DirectConsumer::otherMixin();
+"#;
+    let calls = r#"<?php
+namespace app\test;
+
+use think\Order;
+use app\OrderModel;
+use app\DirectConsumer;
+use app\DirectChild;
+use app\OtherConsumer;
+use app\common\traits\model\DocBaseModelTrait;
+use think\Db\Query;
+
+Order::where('a');
+OrderModel::where('b');
+DirectConsumer::where('c');
+DirectChild::where('d');
+OtherConsumer::where('e');
+DocBaseModelTrait::where('f');
+Query::where('explicit-mixin-owner');
+
+// Query::where('comment') is not a call site
+$s = 'Order::where("string")';
+$u = <<<TXT
+OrderModel::where(heredoc)
+TXT;
+$obj = new \stdClass();
+$obj::where('dynamic');
+$obj->where('member');
+echo Order::where;
+"#;
+    let files: &[(&str, &str)] = &[
+        ("Query.php", TRAIT_QUERY_PHP),
+        ("Arr.php", TRAIT_ARR_PHP),
+        ("DocBaseModelTrait.php", TRAIT_DOCBAR_PHP),
+        ("Model.php", TRAIT_MODEL_PHP),
+        ("Order.php", TRAIT_ORDER_PHP),
+        ("OrderModel.php", TRAIT_ORDER_MODEL_PHP),
+        ("DirectConsumer.php", TRAIT_DIRECT_PHP),
+        ("DirectChild.php", TRAIT_DIRECT_CHILD_PHP),
+        ("OtherConsumer.php", TRAIT_OTHER_CONSUMER_PHP),
+        ("calls.php", calls),
+        ("mixin_calls.php", mixin_calls),
+    ];
+    let (_dir, mut server) = setup(files).await;
+    for (name, text) in files {
+        server.open(name, text).await;
+    }
+
+    // The trait doc tag token is at line 4, cols 40..45 (`where`).
+    let tag_line = 4u32;
+    let tag_ch = 40u32;
+    let tag_expected = "DocBaseModelTrait.php:4:40-4:45";
+    assert_def_and_decl(
+        &mut server,
+        "DocBaseModelTrait.php",
+        tag_line,
+        tag_ch,
+        tag_expected,
+    )
+    .await;
+
+    // Every consumer call resolves to the exact trait tag token.
+    let call_markers = [
+        "Order::where",
+        "OrderModel::where",
+        "DirectConsumer::where",
+        "DirectChild::where",
+        "OtherConsumer::where",
+        "DocBaseModelTrait::where",
+    ];
+    let mut expected_locs: Vec<String> = Vec::new();
+    for marker in call_markers {
+        let (line, ch) = pos_at(calls, marker, marker.find("where").unwrap());
+        assert_def_and_decl(&mut server, "calls.php", line, ch, tag_expected).await;
+        expected_locs.push(format!("calls.php:{line}:{ch}-{line}:{}", ch + 5));
+    }
+    expected_locs.sort();
+    let calls_expected = expected_locs.join("\n");
+
+    // References from the tag cursor: six exact call sites, no decoys. The
+    // explicit `Query::where(...)` call belongs to Query's real method and is
+    // excluded from the trait `@method` reference set.
+    let refs_no_decl = server
+        .references("DocBaseModelTrait.php", tag_line, tag_ch, false)
+        .await;
+    assert!(
+        refs_no_decl["error"].is_null(),
+        "refs errored: {refs_no_decl:?}"
+    );
+    assert_eq!(
+        render_locations(&refs_no_decl, &server.uri("")),
+        calls_expected
+    );
+    let refs_with_decl = server
+        .references("DocBaseModelTrait.php", tag_line, tag_ch, true)
+        .await;
+    assert!(
+        refs_with_decl["error"].is_null(),
+        "refs errored: {refs_with_decl:?}"
+    );
+    assert_eq!(
+        render_locations(&refs_with_decl, &server.uri("")),
+        format!("{tag_expected}\n{calls_expected}")
+    );
+
+    // References from a usage cursor (`OrderModel::where`) give the same set.
+    let (usage_line, usage_ch) = pos_at(calls, "OrderModel::where", "OrderModel::".len());
+    let usage_no_decl = server
+        .references("calls.php", usage_line, usage_ch, false)
+        .await;
+    assert!(
+        usage_no_decl["error"].is_null(),
+        "refs errored: {usage_no_decl:?}"
+    );
+    assert_eq!(
+        render_locations(&usage_no_decl, &server.uri("")),
+        calls_expected
+    );
+    let usage_with_decl = server
+        .references("calls.php", usage_line, usage_ch, true)
+        .await;
+    assert!(
+        usage_with_decl["error"].is_null(),
+        "refs errored: {usage_with_decl:?}"
+    );
+    assert_eq!(
+        render_locations(&usage_with_decl, &server.uri("")),
+        format!("{tag_expected}\n{calls_expected}")
+    );
+
+    // The explicit `Query::where(...)` call belongs to Query and was excluded
+    // from every reference set above (it is not one of the six call sites).
+
+    // A different method on the `@mixin \think\Db\Query` target keeps its
+    // ordinary mixin/member resolution (not rewritten to the @method tag).
+    for marker in ["OrderModel::otherMixin", "DirectConsumer::otherMixin"] {
+        let (line, ch) = pos_at(mixin_calls, marker, marker.find("otherMixin").unwrap());
+        assert_def_and_decl(
+            &mut server,
+            "mixin_calls.php",
+            line,
+            ch,
+            "Query.php:6:27-6:37",
+        )
+        .await;
+    }
+}
+
+/// A trait's `@method` tag shares its docblock with `@mixin`; a real method
+/// of the same name on the trait / parent / implementing interface still
+/// wins, and a real method from the consuming class wins at usage sites.
+#[tokio::test]
+async fn trait_docblock_method_real_php_priority_preserved() {
+    let trait_real = r#"<?php
+namespace app;
+
+/**
+ * @method static void where()
+ * @mixin \think\Db\Query
+ */
+trait RealWhereTrait
+{
+    public static function where(): void {}
+}
+"#;
+    let iface = r#"<?php
+namespace app;
+
+interface WhereInterface
+{
+    public static function where(): void;
+}
+"#;
+    let iface_trait = r#"<?php
+namespace app;
+
+/**
+ * @method static void where()
+ */
+trait IfaceWhereTrait
+{
+}
+"#;
+    let iface_host = r#"<?php
+namespace app;
+
+/**
+ * @method static void where()
+ */
+class IfaceHost implements WhereInterface
+{
+}
+"#;
+    let iface_trait_host = r#"<?php
+namespace app;
+
+/**
+ * @method static void where()
+ */
+class IfaceTraitHost implements WhereInterface
+{
+    use IfaceWhereTrait;
+}
+"#;
+    let parent_cls = r#"<?php
+namespace app;
+
+class RealParent
+{
+    public static function where(): void {}
+}
+"#;
+    let child = r#"<?php
+namespace app;
+
+/**
+ * @method static void where()
+ */
+class ParentDocChild extends RealParent
+{
+}
+"#;
+    let own = r#"<?php
+namespace app;
+
+/**
+ * @method static void where()
+ */
+class OwnReal
+{
+    public static function where(): void {}
+}
+"#;
+    let caller = r#"<?php
+namespace app\test;
+
+use app\RealWhereTrait;
+use app\IfaceHost;
+use app\IfaceTraitHost;
+use app\ParentDocChild;
+use app\OwnReal;
+
+RealWhereTrait::where();
+IfaceHost::where();
+IfaceTraitHost::where();
+ParentDocChild::where();
+OwnReal::where();
+"#;
+    let (_dir, mut server) = setup(&[
+        ("RealWhereTrait.php", trait_real),
+        ("WhereInterface.php", iface),
+        ("IfaceWhereTrait.php", iface_trait),
+        ("IfaceHost.php", iface_host),
+        ("IfaceTraitHost.php", iface_trait_host),
+        ("RealParent.php", parent_cls),
+        ("ParentDocChild.php", child),
+        ("OwnReal.php", own),
+        ("caller.php", caller),
+    ])
+    .await;
+    for (name, text) in [
+        ("RealWhereTrait.php", trait_real),
+        ("WhereInterface.php", iface),
+        ("IfaceWhereTrait.php", iface_trait),
+        ("IfaceHost.php", iface_host),
+        ("IfaceTraitHost.php", iface_trait_host),
+        ("RealParent.php", parent_cls),
+        ("ParentDocChild.php", child),
+        ("OwnReal.php", own),
+        ("caller.php", caller),
+    ] {
+        server.open(name, text).await;
+    }
+
+    // Trait real method wins at usage and tag cursor.
+    let (line, ch) = pos_at(
+        caller,
+        "RealWhereTrait::where",
+        "RealWhereTrait::".len() + 1,
+    );
+    assert_def_and_decl(
+        &mut server,
+        "caller.php",
+        line,
+        ch,
+        "RealWhereTrait.php:9:27-9:32",
+    )
+    .await;
+    assert_def_and_decl(
+        &mut server,
+        "RealWhereTrait.php",
+        4,
+        23,
+        "RealWhereTrait.php:9:27-9:32",
+    )
+    .await;
+
+    // Interface real method wins (inherited through implements).
+    let (line, ch) = pos_at(caller, "IfaceHost::where", "IfaceHost::".len() + 1);
+    assert_def_and_decl(
+        &mut server,
+        "caller.php",
+        line,
+        ch,
+        "WhereInterface.php:5:27-5:32",
+    )
+    .await;
+    // Interface real method wins over both the class and trait @method tags.
+    let (line, ch) = pos_at(
+        caller,
+        "IfaceTraitHost::where",
+        "IfaceTraitHost::".len() + 1,
+    );
+    assert_def_and_decl(
+        &mut server,
+        "caller.php",
+        line,
+        ch,
+        "WhereInterface.php:5:27-5:32",
+    )
+    .await;
+
+    // Parent real method wins.
+    let (line, ch) = pos_at(
+        caller,
+        "ParentDocChild::where",
+        "ParentDocChild::".len() + 1,
+    );
+    assert_def_and_decl(
+        &mut server,
+        "caller.php",
+        line,
+        ch,
+        "RealParent.php:5:27-5:32",
+    )
+    .await;
+
+    // Own real method wins.
+    let (line, ch) = pos_at(caller, "OwnReal::where", "OwnReal::".len() + 1);
+    assert_def_and_decl(&mut server, "caller.php", line, ch, "OwnReal.php:8:27-8:32").await;
 }

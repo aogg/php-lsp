@@ -2180,9 +2180,10 @@ impl LanguageServer for Backend {
             // or literal `Class::method(...)` call): resolve before the
             // open-docs / workspace-index declaration fallbacks, which scan
             // declarations by bare name across the whole workspace and would
-            // otherwise land on an unrelated same-named property. Real methods
-            // on the host (including inherited/trait/interface/mixin ones)
-            // always win inside the shared resolver; ordinary methods without
+            // otherwise land on an unrelated same-named property. Real PHP
+            // methods on the host (own/trait/parent/interface) always win
+            // inside the shared resolver; `@mixin` coexists with @method and
+            // ordinary methods without
             // an `@method` tag are never intercepted here.
             if let Some(word) = word_at_position(&source, position) {
                 let doc_for_docblock = self.get_doc(uri);

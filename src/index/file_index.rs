@@ -670,10 +670,10 @@ fn constants<'a>(
     consts.iter().map(|c| c.name.as_ref().into()).collect()
 }
 
-fn doc_methods(c: &mir::ClassDef) -> Vec<DocMethodEntry> {
-    let mut entries: Vec<(SortKey, DocMethodEntry)> = c
-        .own_methods
-        .values()
+fn doc_methods<'a>(
+    own_methods: impl Iterator<Item = &'a Arc<mir::MethodDef>>,
+) -> Vec<DocMethodEntry> {
+    let mut entries: Vec<(SortKey, DocMethodEntry)> = own_methods
         .filter(|m| m.is_virtual)
         .map(|m| {
             let entry = DocMethodEntry {
@@ -799,7 +799,7 @@ fn class_decl(text: &SourceText<'_>, c: &mir::ClassDef) -> Decl {
         methods,
         properties,
         constants,
-        doc_methods: doc_methods(c),
+        doc_methods: doc_methods(c.own_methods.values()),
         mixins: c.mixins.iter().map(absolute).collect(),
         trait_method_aliases: trait_method_aliases(c),
         ..empty_class(line, name_char)
@@ -846,6 +846,7 @@ fn trait_decl(text: &SourceText<'_>, t: &mir::TraitDef) -> Decl {
         methods,
         properties,
         constants,
+        doc_methods: doc_methods(t.own_methods.values()),
         ..empty_class(line, name_char)
     })
 }
@@ -1298,6 +1299,23 @@ mod tests {
         let src = "<?php\nclass Plain {\n    public function foo(): void {}\n}";
         let idx = FileIndex::from_source("file:///t.php", src);
         assert!(idx.classes[0].doc_methods.is_empty());
+    }
+
+    #[test]
+    fn extracts_doc_methods_from_trait_docblock() {
+        let src = "<?php\n/**\n * @method static Query where(string $col)\n * @mixin \\think\\Db\\Query\n */\ntrait BaseTrait {}";
+        let idx = FileIndex::from_source("file:///t.php", src);
+        let cls = &idx.classes[0];
+        assert_eq!(cls.kind, ClassKind::Trait);
+        assert_eq!(
+            cls.doc_methods.len(),
+            1,
+            "expected 1 @method entry on trait"
+        );
+        let where_m = &cls.doc_methods[0];
+        assert_eq!(where_m.name.as_ref(), "where");
+        assert!(where_m.is_static);
+        assert_eq!(where_m.start_line, 2);
     }
 
     #[test]

@@ -48,8 +48,18 @@ use crate::navigation::moniker::resolve_fqn;
 /// name token Location (the label the declaration/definition features jump
 /// to) when the host declaration is known.
 pub(crate) struct VirtualMethodTarget {
+    /// The class-like (class/interface/trait/enum) whose docblock carries the
+    /// `@method` tag. For a trait `@method`, every class/trait that composes
+    /// the trait (and subclasses of those classes) dispatches to this tag;
+    /// `call_site_owners` carries that full consumer set.
     pub owner_fqn: String,
     pub method: String,
+    /// Class-like FQNs whose static `Name::method(...)` calls resolve to this
+    /// virtual method: the declaring host itself plus every transitive
+    /// subtype/trait user (and subclasses of trait users). The workspace scan
+    /// matches the class side against this set so a trait `@method` collects
+    /// call sites from every class that uses the trait.
+    pub call_site_owners: Vec<String>,
     /// `(file, precise method-name token range)` of the `@method` tag itself,
     /// when the host declaration is known: from the requesting doc for a
     /// declaration-site cursor, from the workspace index for a call-site
@@ -291,13 +301,33 @@ fn is_code_name_token(kind: TokenKind, text: &str) -> bool {
 /// Static call sites of one virtual method in one file's source, as
 /// `(0-based line, utf16 col start, utf16 col end)` over the method-name
 /// token. Case-insensitive on both sides (PHP names are).
+#[cfg(test)]
 pub(crate) fn scan_static_call_sites(
     source: &str,
     owner_fqn: &str,
     method: &str,
 ) -> Vec<(u32, u32, u32)> {
     let owner = owner_fqn.trim_start_matches('\\').to_ascii_lowercase();
-    if owner.is_empty() || method.is_empty() {
+    scan_static_call_sites_for_owners(source, &[owner], method)
+}
+
+/// [`scan_static_call_sites`] for a set of owner FQNs (case-insensitive,
+/// leading `\` ignored). A trait `@method` is callable through every class
+/// that composes the trait and through their subclasses, so the reference
+/// scan matches the resolved class side against the whole consumer set.
+pub(crate) fn scan_static_call_sites_for_owners(
+    source: &str,
+    owners: &[String],
+    method: &str,
+) -> Vec<(u32, u32, u32)> {
+    let mut owner_set: Vec<String> = owners
+        .iter()
+        .map(|o| o.trim_start_matches('\\').to_ascii_lowercase())
+        .filter(|o| !o.is_empty())
+        .collect();
+    owner_set.sort();
+    owner_set.dedup();
+    if owner_set.is_empty() || method.is_empty() {
         return Vec::new();
     }
     // Gate before any lexing: a file with no `::` can never yield a static
@@ -353,7 +383,11 @@ pub(crate) fn scan_static_call_sites(
             }
             Phase::AwaitParen(resolved, callee) => match kind {
                 TokenKind::LeftParen => {
-                    if resolved.as_deref() == Some(owner.as_str()) {
+                    if resolved.as_deref().is_some_and(|resolved| {
+                        owner_set
+                            .binary_search_by(|probe| probe.as_str().cmp(resolved))
+                            .is_ok()
+                    }) {
                         spans.push(callee);
                     }
                     continue;

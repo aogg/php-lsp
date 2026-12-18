@@ -23,7 +23,10 @@ use super::super::{Backend, class_before_double_colon, resolve_reference_symbol}
 /// `Class::method(...)` static call whose class documents that method:
 /// either the host class really declares a same-named method (which always
 /// wins over the PHPDoc virtual method, including an inherited/trait/
-/// interface/mixin declaration) or the `@method` virtual method target.
+/// interface declaration) or the `@method` virtual method target. `@mixin`
+/// is PHPDoc virtual forwarding, not a real declaration, so it never wins
+/// over an `@method` tag of the same name; mixin members keep resolving
+/// through the ordinary mir/@mixin member pipeline.
 pub(crate) enum DocblockMethodTarget {
     RealMethod {
         location: Location,
@@ -109,8 +112,9 @@ impl Backend {
             // workspace-index fallbacks so the label resolves to its own exact
             // token and a call resolves to the exact tag token instead of an
             // unrelated same-named property elsewhere in the workspace. Real
-            // methods on the host (or its ancestors/traits/interfaces/mixins)
-            // are checked first and always win; ordinary methods with no
+            // methods on the host (or its ancestors/traits/interfaces) are
+            // checked first and always win; `@mixin` is PHPDoc virtual
+            // forwarding and coexists with @method; ordinary methods with no
             // `@method` tag never enter this branch and keep their existing
             // pipeline. This runs before the bareword gate because a
             // semi-reserved method name (`@method ... list()`) is a valid
@@ -983,7 +987,11 @@ impl Backend {
     ) -> Result<Vec<Location>> {
         let docs = Arc::clone(&self.docs);
         let request_file: Arc<str> = Arc::from(request_uri.as_str());
-        let owner = target.owner_fqn.clone();
+        let owners = if target.call_site_owners.is_empty() {
+            vec![target.owner_fqn.clone()]
+        } else {
+            target.call_site_owners.clone()
+        };
         let method = target.method.clone();
         let tuples = tokio::task::spawn_blocking(move || {
             let mut files: Vec<Arc<str>> = Vec::new();
@@ -1004,8 +1012,8 @@ impl Backend {
                     continue;
                 };
                 for (line, start, end) in
-                    crate::navigation::docblock_method_refs::scan_static_call_sites(
-                        &text, &owner, &method,
+                    crate::navigation::docblock_method_refs::scan_static_call_sites_for_owners(
+                        &text, &owners, &method,
                     )
                 {
                     out.push((file.clone(), line, start, end));
@@ -1044,10 +1052,12 @@ impl Backend {
                 method: word.to_string(),
             });
         }
+        let call_site_owners = self.docblock_call_site_owners(&wi, &owner_fqn, None);
         Some(DocblockMethodTarget::Virtual(
             crate::navigation::docblock_method_refs::VirtualMethodTarget {
                 owner_fqn,
                 method: word.to_string(),
+                call_site_owners,
                 decl: Some((uri.clone(), tag_range)),
             },
         ))
@@ -1101,7 +1111,8 @@ impl Backend {
             .trim_start_matches('\\')
             .to_string();
         let wi = self.workspace_index_async().await;
-        let (decl_uri, decl_range) = self.find_doc_method_decl(&wi, &owner_fqn, word)?;
+        let (decl_uri, decl_range, decl_owner_fqn) =
+            self.find_doc_method_decl(&wi, &owner_fqn, word)?;
         if let Some(location) = self.find_real_method_location(&wi, &owner_fqn, word) {
             return Some(DocblockMethodTarget::RealMethod {
                 location,
@@ -1109,10 +1120,13 @@ impl Backend {
                 method: word.to_string(),
             });
         }
+        let call_site_owners =
+            self.docblock_call_site_owners(&wi, &decl_owner_fqn, Some(&owner_fqn));
         Some(DocblockMethodTarget::Virtual(
             crate::navigation::docblock_method_refs::VirtualMethodTarget {
-                owner_fqn,
+                owner_fqn: decl_owner_fqn,
                 method: word.to_string(),
+                call_site_owners,
                 decl: Some((decl_uri, decl_range)),
             },
         ))
@@ -1196,12 +1210,15 @@ impl Backend {
     }
 
     /// The real (non-`@method`) method declaration named `method` on
-    /// `owner_fqn` or its `extends`/trait/interface/mixin hierarchy, if any.
-    /// `ClassDef::methods` is the index's real-method list (`@method` entries
-    /// live separately in `doc_methods`), so walking it is exactly the
-    /// "does the host class really have this method?" check. Trait method
-    /// aliases (`use T { original as alias; }`) count as real declarations
-    /// too and resolve to the trait's original method.
+    /// `owner_fqn` or its real PHP hierarchy (`extends` / `use` traits /
+    /// `implements` interfaces), if any. `ClassDef::methods` is the index's
+    /// real-method list (`@method` entries live separately in `doc_methods`),
+    /// so walking it is exactly the "does the host class really have this
+    /// method?" check. Trait method aliases (`use T { original as alias; }`)
+    /// count as real declarations too and resolve to the trait's original
+    /// method. `@mixin` is deliberately NOT walked: its members are PHPDoc
+    /// virtual forwarding and must coexist with `@method` tags instead of
+    /// shadowing them.
     fn find_real_method_location(
         &self,
         wi: &crate::db::workspace_index::WorkspaceIndexData,
@@ -1274,34 +1291,47 @@ impl Backend {
                 return Some(loc);
             }
         }
-        for mixin in &cls.mixins {
-            if let Some(loc) = self.find_real_method_in_class(wi, mixin, method, seen) {
-                return Some(loc);
-            }
-        }
         None
     }
 
-    /// The workspace class whose FQN matches `owner` (case-insensitively) and
-    /// whose class docblock carries an `@method` tag naming `method`: its file
-    /// URI and the exact method-name token Range (computed from the salsa
-    /// cached parsed doc via `class_doc_method_range`, since the index's
-    /// `DocMethodEntry` keeps only `start_line` for cache compatibility).
+    /// The workspace class-like whose FQN matches `owner` (case-insensitively)
+    /// or whose hierarchy (parent / traits / interfaces, transitively) carries
+    /// an `@method` tag naming `method`: its file URI, the exact method-name
+    /// token Range, and the FQN of the declaring class-like (which may differ
+    /// from `owner` when a trait or parent declares the tag).
     fn find_doc_method_decl(
         &self,
         wi: &crate::db::workspace_index::WorkspaceIndexData,
         owner_fqn: &str,
         method: &str,
-    ) -> Option<(Uri, Range)> {
-        let (uri, cls) = self.lookup_class_in_index(wi, owner_fqn)?;
+    ) -> Option<(Uri, Range, String)> {
+        let mut seen = std::collections::HashSet::new();
+        self.find_doc_method_decl_in_class(wi, owner_fqn, method, &mut seen)
+    }
+
+    fn find_doc_method_decl_in_class(
+        &self,
+        wi: &crate::db::workspace_index::WorkspaceIndexData,
+        class_fqn: &str,
+        method: &str,
+        seen: &mut std::collections::HashSet<(String, String)>,
+    ) -> Option<(Uri, Range, String)> {
+        let key = (
+            class_fqn.trim_start_matches('\\').to_ascii_lowercase(),
+            method.to_ascii_lowercase(),
+        );
+        if !seen.insert(key) {
+            return None;
+        }
+        let (uri, cls) = self.lookup_class_in_index(wi, class_fqn)?;
         if !cls
             .fqn
             .trim_start_matches('\\')
-            .eq_ignore_ascii_case(owner_fqn.trim_start_matches('\\'))
+            .eq_ignore_ascii_case(class_fqn.trim_start_matches('\\'))
         {
             return None;
         }
-        let doc = self.docs.get_doc_salsa(uri)?;
+        let declaring_fqn = cls.fqn.trim_start_matches('\\').to_string();
         // The index's `doc_methods` row is the fast existence gate. It is
         // absent when mir skipped a docblock `@method` because the class also
         // declares a real method of that name (mir keeps the real method and
@@ -1312,13 +1342,112 @@ impl Backend {
             .doc_methods
             .iter()
             .any(|m| m.name.eq_ignore_ascii_case(method));
-        if !in_index && !crate::text::contains_ascii_case_insensitive(doc.source(), "@method") {
-            return None;
+        if in_index
+            || self.docs.get_doc_salsa(uri).is_some_and(|doc| {
+                crate::text::contains_ascii_case_insensitive(doc.source(), "@method")
+            })
+        {
+            if let Some(doc) = self.docs.get_doc_salsa(uri)
+                && let Some(range) = crate::navigation::docblock_method_refs::class_doc_method_range(
+                    &doc,
+                    &declaring_fqn,
+                    method,
+                    None,
+                )
+            {
+                return Some((uri.clone(), range, declaring_fqn));
+            }
         }
-        let range = crate::navigation::docblock_method_refs::class_doc_method_range(
-            &doc, owner_fqn, method, None,
-        )?;
-        Some((uri.clone(), range))
+        if let Some(parent) = cls.parent.as_deref()
+            && let Some(found) = self.find_doc_method_decl_in_class(wi, parent, method, seen)
+        {
+            return Some(found);
+        }
+        for trait_fqn in &cls.traits {
+            if let Some(found) = self.find_doc_method_decl_in_class(wi, trait_fqn, method, seen) {
+                return Some(found);
+            }
+        }
+        for interface in &cls.implements {
+            if let Some(found) = self.find_doc_method_decl_in_class(wi, interface, method, seen) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// All class-like FQNs whose static `Name::method(...)` call resolves to
+    /// the `@method` tag declared on `decl_owner_fqn`: the declaring owner
+    /// itself, every class/trait that extends/implements/uses it (transitively,
+    /// so a trait `@method` reaches classes using the trait and their
+    /// subclasses), plus `caller_fqn` when given (the call-site owner that led
+    /// here, guarding against a not-yet-committed hierarchy edge).
+    fn docblock_call_site_owners(
+        &self,
+        wi: &crate::db::workspace_index::WorkspaceIndexData,
+        decl_owner_fqn: &str,
+        caller_fqn: Option<&str>,
+    ) -> Vec<String> {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let normalize = |s: &str| s.trim_start_matches('\\').to_string();
+        let mut display: HashMap<String, String> = HashMap::new();
+        let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
+        for (_, index) in &wi.files {
+            for cls in &index.classes {
+                let fqn = normalize(&cls.fqn);
+                let key = fqn.to_ascii_lowercase();
+                display.entry(key.clone()).or_insert_with(|| fqn.clone());
+                let mut edges: Vec<&str> = Vec::new();
+                if let Some(parent) = cls.parent.as_deref() {
+                    edges.push(parent);
+                }
+                for interface in &cls.implements {
+                    edges.push(interface);
+                }
+                for trait_fqn in &cls.traits {
+                    edges.push(trait_fqn);
+                }
+                for dep in edges {
+                    let dep_key = dep.trim_start_matches('\\').to_ascii_lowercase();
+                    if dep_key.is_empty() || dep_key == key {
+                        continue;
+                    }
+                    dependents.entry(dep_key).or_default().push(key.clone());
+                }
+            }
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let decl_key = normalize(decl_owner_fqn).to_ascii_lowercase();
+        if !decl_key.is_empty() {
+            seen.insert(decl_key.clone());
+            queue.push_back(decl_key);
+        }
+        if let Some(caller) = caller_fqn {
+            let key = normalize(caller).to_ascii_lowercase();
+            if !key.is_empty() && seen.insert(key.clone()) {
+                display
+                    .entry(key.clone())
+                    .or_insert_with(|| normalize(caller));
+                queue.push_back(key);
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            if let Some(children) = dependents.get(&current) {
+                for child in children {
+                    if seen.insert(child.clone()) {
+                        queue.push_back(child.clone());
+                    }
+                }
+            }
+        }
+        let mut out: Vec<String> = seen
+            .into_iter()
+            .map(|key| display.get(&key).cloned().unwrap_or(key))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Rename via mir's inverted indexes: resolve the symbol under the cursor
