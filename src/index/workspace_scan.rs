@@ -628,6 +628,58 @@ mod tests {
         assert_eq!(scan_count(dir.path(), &[]).await, 7);
     }
 
+    #[tokio::test]
+    async fn gitignored_framework_dir_without_checkout_is_indexed_for_fallback() {
+        // FastAdmin/ThinkPHP zuodian layout: the framework lives in a
+        // `.gitignore`d directory that is NOT its own checkout. The scan must
+        // index it — psr4_goto's composer-generated fallback resolves vendor
+        // packages into exactly these dirs — while a directory that carries
+        // its own `.git` (a separate checkout) stays skipped, per
+        // `is_ignored_checkout`.
+        let dir = tempfile::tempdir().unwrap();
+        git_repo(dir.path(), "thinkphp/\nruntime/\n");
+        write_php(dir.path(), "thinkphp/library/think/App.php");
+        write_php(dir.path(), "runtime/stale/Cache.php");
+        write_php(dir.path(), "application/Index.php");
+        write_php(dir.path(), "thinkphp/clone/Remote.php");
+        std::fs::create_dir(dir.path().join("thinkphp/clone/.git")).unwrap();
+
+        let docs = Arc::new(DocumentStore::new());
+        scan_workspace(
+            dir.path().to_path_buf(),
+            Arc::clone(&docs),
+            OpenFiles::default(),
+            &[],
+            &[],
+            &[],
+            &Default::default(),
+            50_000,
+            None,
+        )
+        .await;
+        let indexed: Vec<String> = docs
+            .workspace_file_paths()
+            .iter()
+            .filter_map(|f| {
+                let uri = f.parse::<Uri>().ok()?;
+                uri.to_file_path().map(|p| p.into_owned())
+            })
+            .map(|p| {
+                p.strip_prefix(dir.path())
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        // Ignored-but-not-a-checkout dirs land in the index (fallback targets).
+        assert!(indexed.contains(&"thinkphp/library/think/App.php".to_string()));
+        assert!(indexed.contains(&"runtime/stale/Cache.php".to_string()));
+        assert!(indexed.contains(&"application/Index.php".to_string()));
+        // The same ignored dir with its own .git is a checkout: skipped.
+        assert!(!indexed.contains(&"thinkphp/clone/Remote.php".to_string()));
+        assert_eq!(indexed.len(), 3);
+    }
+
     #[test]
     fn scan_skips_file_agrees_with_the_walk() {
         use super::scan_skips_file;

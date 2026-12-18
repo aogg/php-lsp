@@ -340,7 +340,13 @@ impl Backend {
         // Classes are declared by their short (unqualified) name, e.g. `class Foo`
         // not `class App\Services\Foo`.
         let short_name = fqn.split('\\').next_back()?;
-        let range = find_declaration_range(&doc, short_name)?;
+        // Refine to the declaration like navigation.rs does, but fall back to
+        // the file header instead of dropping the hit: fallback resolutions
+        // from the generated-file layer (autoload.files entries, classmap
+        // targets) can be function-only files with no class declaration to
+        // find, and a file-level jump beats a dead end there.
+        let range = find_declaration_range(&doc, short_name)
+            .unwrap_or_else(|| Range::new(Position::new(0, 0), Position::new(0, 0)));
 
         Some(Location {
             uri: file_uri,
