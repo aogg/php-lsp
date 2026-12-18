@@ -573,6 +573,17 @@ fn class_before_double_colon(source: &str, position: Position) -> Option<String>
         class_start -= 1;
     }
 
+    // A `$` immediately before the class-side word means a dynamic class
+    // expression (`$db::name(...)`), and a preceding `->`/`?->` means a
+    // member expression (`$this->foo::bar(...)`); neither is a literal class
+    // name. Treating the trailing identifier as a class would wrongly
+    // attribute the call/constant to a same-named class.
+    if class_start > 0 && chars[class_start - 1] == '$' {
+        return None;
+    }
+    if class_start >= 2 && chars[class_start - 1] == '>' && chars[class_start - 2] == '-' {
+        return None;
+    }
     let name: String = chars[class_start..class_end].iter().collect();
     if name.is_empty() { None } else { Some(name) }
 }

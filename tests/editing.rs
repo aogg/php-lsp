@@ -77,6 +77,10 @@ mod feature_item_resolve;
 mod feature_linked_editing;
 #[path = "editing/feature_member_model.rs"]
 mod feature_member_model;
+#[path = "editing/feature_navigation_docblock_methods.rs"]
+mod feature_navigation_docblock_methods;
+#[path = "editing/feature_references_docblock_methods.rs"]
+mod feature_references_docblock_methods;
 #[path = "editing/feature_selection_range.rs"]
 mod feature_selection_range;
 #[path = "editing/feature_signature_help.rs"]

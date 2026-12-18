@@ -2176,6 +2176,29 @@ impl LanguageServer for Backend {
                     return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
                 }
             }
+            // Docblock `@method` virtual-method declaration cursor (tag label
+            // or literal `Class::method(...)` call): resolve before the
+            // open-docs / workspace-index declaration fallbacks, which scan
+            // declarations by bare name across the whole workspace and would
+            // otherwise land on an unrelated same-named property. Real methods
+            // on the host (including inherited/trait/interface/mixin ones)
+            // always win inside the shared resolver; ordinary methods without
+            // an `@method` tag are never intercepted here.
+            if let Some(word) = word_at_position(&source, position) {
+                let doc_for_docblock = self.get_doc(uri);
+                if let Some(loc) = self
+                    .resolve_docblock_method_navigation(
+                        uri,
+                        doc_for_docblock.as_ref(),
+                        &source,
+                        position,
+                        &word,
+                    )
+                    .await
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
+                }
+            }
             // First pass: open-file ParsedDocs give accurate character
             // positions. Walking every open doc's AST is CPU-bound; keep it
             // off the async runtime worker. A separate hop (rather than one
@@ -2211,6 +2234,17 @@ impl LanguageServer for Backend {
                 })
                 .await
                 .unwrap_or_default();
+            // Do not let the bare-name index fallback land on an `@method` tag
+            // token for a cursor that the explicit tag/call branch above
+            // declined (non-call `Class::name`, dynamic member receiver, ...).
+            let second_pass = second_pass.filter(|loc| {
+                self.docs.get_doc_salsa(&loc.uri).is_none_or(|doc| {
+                    !crate::navigation::docblock_method_refs::position_is_in_doc_comment(
+                        &doc,
+                        loc.range.start,
+                    )
+                })
+            });
             Ok(second_pass.map(GotoDefinitionResponse::Scalar))
         })
         .await

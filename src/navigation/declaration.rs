@@ -11,7 +11,6 @@ use std::sync::Arc;
 use tower_lsp_server::ls_types::{Location, Position, Uri};
 
 use crate::document::ast::ParsedDoc;
-use crate::lang::docblock::parse_docblock;
 use crate::lang::is_unresolvable_bareword_at;
 use crate::text::{strip_variable_sigil, word_at_position};
 use crate::types::resolve::{Declaration, resolve_declaration};
@@ -231,11 +230,11 @@ fn any_declaration_in_stmts(
                     }
                 }
                 if let Some(doc_comment) = e.doc_comment
-                    && let Some(line) = doc_method_tag_line(sv, doc_comment, word)
+                    && let Some(range) = doc_method_tag_range(sv, doc_comment, word, None)
                 {
                     return Some(Location {
                         uri: uri.clone(),
-                        range: crate::text::zero_width_range(line),
+                        range,
                     });
                 }
             }
@@ -286,11 +285,11 @@ fn any_class_like_declaration_in_members(
     }
 
     if let Some(doc_comment) = scope.doc_comment
-        && let Some(line) = doc_method_tag_line(scope.sv, doc_comment, word)
+        && let Some(range) = doc_method_tag_range(scope.sv, doc_comment, word, None)
     {
         return Some(Location {
             uri: scope.uri.clone(),
-            range: crate::text::zero_width_range(line),
+            range,
         });
     }
 
@@ -309,33 +308,164 @@ struct ClassLikeScope<'a> {
     doc_comment: Option<php_ast::Comment<'a>>,
 }
 
-fn doc_method_tag_line(
+/// The precise UTF-16 `Range` of the method-name token on the `@method` tag
+/// naming `method_name` inside `doc_comment`, or `None` when the docblock has
+/// no matching tag.
+///
+/// Only docblock tag lines count: the line (after an optional leading
+/// whitespace) must start with `*` (or be the `/**` opener of a single-line
+/// docblock), followed by the `@method` tag at the start of the line content.
+/// A description line mentioning `@method` or a `//` comment is never
+/// considered. The signature is parsed as `@method [static] [Type]
+/// name(...)`: the identifier immediately before the parameter list's `(` is
+/// the method name, so `$name` parameters and `rename(...)` substrings never
+/// match `name`. Matching is ASCII-case-insensitive, but the returned Range is
+/// computed from the original source offsets through `SourceView::range_of`
+/// (never from a lowercased copy), so UTF-16 columns stay correct for
+/// multibyte text and CRLF files.
+///
+/// `cursor`, when supplied, restricts the result to the matching tag token
+/// that actually contains the cursor byte offset (so a cursor on a different
+/// line/token never falls back to the first same-named tag). With `None`, the
+/// first matching tag is returned.
+pub(crate) fn doc_method_tag_range(
     view: crate::document::ast::SourceView<'_>,
     doc_comment: php_ast::Comment<'_>,
     method_name: &str,
-) -> Option<u32> {
-    let methods = parse_docblock(doc_comment.text).methods;
-    if !methods
-        .iter()
-        .any(|m| m.name.eq_ignore_ascii_case(method_name))
-    {
-        return None;
-    }
+    cursor: Option<u32>,
+) -> Option<tower_lsp_server::ls_types::Range> {
     let text = doc_comment.text;
     let base = doc_comment.span.start as usize;
-    let mut offset = 0usize;
-    while let Some(tag_pos) = text[offset..].find("@method") {
-        let segment_start = offset + tag_pos;
-        let segment = &text[segment_start..];
-        let line_len = segment.find('\n').unwrap_or(segment.len());
-        let needle = format!("{}(", method_name);
-        if segment[..line_len]
-            .to_ascii_lowercase()
-            .contains(&needle.to_ascii_lowercase())
-        {
-            return Some(view.position_of((base + segment_start) as u32).line);
+    let mut line_start = 0usize;
+    while line_start <= text.len() {
+        let line_end = text[line_start..]
+            .find('\n')
+            .map(|i| line_start + i)
+            .unwrap_or(text.len());
+        let raw_line = &text[line_start..line_end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        let trimmed = line.trim_start();
+        let leading = line.len() - trimmed.len();
+        let (content_start, rest) = if let Some(rest) = trimmed.strip_prefix("/**") {
+            (leading + 3, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('*') {
+            (leading + 1, rest)
+        } else {
+            if line_end == text.len() {
+                break;
+            }
+            line_start = line_end + 1;
+            continue;
+        };
+        // A docblock closes at the first `*/`; anything after it is not part
+        // of this comment's tag line (single-line `/** @method ... */`).
+        let content_end = rest.find("*/").unwrap_or(rest.len());
+        let content = &rest[..content_end];
+        let content_trim = content.trim_start();
+        let tag_rel = content.len() - content_trim.len();
+        let tag_abs = content_start + tag_rel;
+        let is_method_tag = content_trim
+            .get(..7)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("@method"))
+            && content_trim[7..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace);
+        if is_method_tag {
+            let after_tag = &content_trim[7..];
+            let body = after_tag.trim_start();
+            let body_ws = after_tag.len() - body.len();
+            // The first `(` in the signature is not always the parameter
+            // list: a callable/Closure return type carries its own parenthesized
+            // parameter list (`@method callable(int): void name()`). Skip such
+            // type parentheses (the matching `)` is followed by a type operator
+            // `:`, `|` or `&`) and use the identifier before the real parameter
+            // list.
+            let mut search_from = 0usize;
+            while let Some(rel_open) = body[search_from..].find('(') {
+                let open = search_from + rel_open;
+                let prefix = body[..open].trim_end();
+                let bytes = prefix.as_bytes();
+                let mut ident_start = prefix.len();
+                while ident_start > 0 {
+                    let Some(ch) = prefix[..ident_start].chars().next_back() else {
+                        break;
+                    };
+                    if ch.is_alphanumeric() || ch == '_' || (ch as u32) >= 0x80 {
+                        ident_start -= ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let ident_end = prefix.len();
+                let preceded_by_dollar = ident_start > 0 && bytes[ident_start - 1] == b'$';
+                let preceded_by_space = ident_start == 0
+                    || prefix[..ident_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace);
+                let valid_ident =
+                    ident_start < ident_end && !preceded_by_dollar && preceded_by_space;
+
+                // Balance parentheses to find the matching close of this open.
+                let close = {
+                    let mut depth = 0usize;
+                    let mut found = None;
+                    for (i, b) in body.as_bytes()[open..].iter().enumerate() {
+                        match b {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    found = Some(open + i);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    found
+                };
+                let paren_is_type = close.is_some_and(|close| {
+                    body.get(close + 1..)
+                        .map(|rest| rest.trim_start())
+                        .is_some_and(|rest| {
+                            rest.starts_with(':') || rest.starts_with('|') || rest.starts_with('&')
+                        })
+                });
+                if paren_is_type {
+                    if let Some(close) = close {
+                        search_from = close + 1;
+                        continue;
+                    }
+                }
+                if valid_ident {
+                    let ident = &prefix[ident_start..ident_end];
+                    if ident.eq_ignore_ascii_case(method_name) {
+                        let body_abs = tag_abs + 7 + body_ws;
+                        let abs_start = (base + line_start + body_abs + ident_start) as u32;
+                        let abs_end = (base + line_start + body_abs + ident_end) as u32;
+                        let span = php_ast::Span::new(abs_start, abs_end);
+                        let hit = match cursor {
+                            Some(offset) => span.start <= offset && offset <= span.end,
+                            None => true,
+                        };
+                        if hit {
+                            return Some(view.range_of(span));
+                        }
+                    }
+                }
+                // This is the signature's parameter list (or not a signature
+                // at all): no later `(` can be the method-name token.
+                break;
+            }
         }
-        offset = segment_start + "@method".len();
+
+        if line_end == text.len() {
+            break;
+        }
+        line_start = line_end + 1;
     }
-    Some(view.position_of(doc_comment.span.start).line)
+    None
 }

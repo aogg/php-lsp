@@ -4,6 +4,7 @@ use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::*;
 
 use crate::analysis::document_highlight::document_highlights;
+use crate::document::ast::ParsedDoc;
 use crate::document::document_store::{ContentModified, SETTLE_POLL, WriteSettle};
 use crate::lang::is_unresolvable_bareword_at;
 use crate::navigation::definition::find_declaration_range;
@@ -17,6 +18,23 @@ use crate::types::type_map::{enclosing_class_at, enclosing_class_fqn_at};
 use super::super::helpers::{promoted_property_at_cursor, range_within};
 use super::super::panic_guard::guard_async_result;
 use super::super::{Backend, class_before_double_colon, resolve_reference_symbol};
+
+/// Result of resolving a cursor onto a docblock `@method` tag or a
+/// `Class::method(...)` static call whose class documents that method:
+/// either the host class really declares a same-named method (which always
+/// wins over the PHPDoc virtual method, including an inherited/trait/
+/// interface/mixin declaration) or the `@method` virtual method target.
+pub(crate) enum DocblockMethodTarget {
+    RealMethod {
+        location: Location,
+        /// Resolved host class FQN + method name of the real method, so a tag
+        /// cursor can search the real method's references directly instead of
+        /// falling into mir's docblock-comment resolution.
+        owner_fqn: String,
+        method: String,
+    },
+    Virtual(crate::navigation::docblock_method_refs::VirtualMethodTarget),
+}
 
 impl Backend {
     pub(crate) async fn handle_goto_definition(
@@ -85,6 +103,25 @@ impl Backend {
                         GotoDefinitionResponse::Array(locations)
                     }));
                 }
+            }
+            // Docblock `@method` virtual-method navigation (tag label or
+            // literal `Class::method(...)` call). Runs before mir/local/
+            // workspace-index fallbacks so the label resolves to its own exact
+            // token and a call resolves to the exact tag token instead of an
+            // unrelated same-named property elsewhere in the workspace. Real
+            // methods on the host (or its ancestors/traits/interfaces/mixins)
+            // are checked first and always win; ordinary methods with no
+            // `@method` tag never enter this branch and keep their existing
+            // pipeline. This runs before the bareword gate because a
+            // semi-reserved method name (`@method ... list()`) is a valid
+            // method name even though `is_bare_keyword_at` gates the keyword
+            // token itself.
+            if let Some(word) = word_at_position(&source, position)
+                && let Some(loc) = self
+                    .resolve_docblock_method_navigation(uri, Some(&doc), &source, position, &word)
+                    .await
+            {
+                return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
             }
             // Bare keyword tokens (`final`, `readonly`, `public`, `string`, ...)
             // are never a resolvable symbol. Bail out before any of the
@@ -258,7 +295,21 @@ impl Backend {
                     .await
                     .flatten();
                 if let Some(refined) = found {
-                    return Ok(Some(GotoDefinitionResponse::Scalar(refined)));
+                    // A bare-name workspace fallback must not resolve to an
+                    // `@method` tag token: those are handled by the explicit
+                    // tag/call branch above (which already declined this
+                    // position), so landing on one here is an unrelated same-
+                    // named PHPDoc tag (e.g. non-call `Db::name` or dynamic
+                    // `$this->foo::bar()`).
+                    let in_doc = self.docs.get_doc_salsa(&refined.uri).is_some_and(|doc| {
+                        crate::navigation::docblock_method_refs::position_is_in_doc_comment(
+                            &doc,
+                            refined.range.start,
+                        )
+                    });
+                    if !in_doc {
+                        return Ok(Some(GotoDefinitionResponse::Scalar(refined)));
+                    }
                 }
             }
 
@@ -403,6 +454,37 @@ impl Backend {
                 None => return Ok(None),
             };
 
+            let doc_opt = self.get_doc(uri);
+
+            // Docblock `@method` tag cursor: resolve before the bareword gate
+            // (a semi-reserved method name like `list` is still a valid
+            // `@method` name). A virtual target answers from the static-call
+            // scan; a same-named real method on the host forces the ordinary
+            // mir reference pipeline to use that real method symbol instead of
+            // mirroring the docblock comment into a guessed function/class.
+            let mut forced_tag_symbol: Option<mir_analyzer::Name> = None;
+            if let Some(doc) = doc_opt.as_ref()
+                && let Some(target) = self
+                    .resolve_docblock_tag_target(uri, doc, position, &word)
+                    .await
+            {
+                match target {
+                    DocblockMethodTarget::Virtual(target) => {
+                        return self
+                            .virtual_method_reference_locations(uri, &target, include_declaration)
+                            .await;
+                    }
+                    DocblockMethodTarget::RealMethod {
+                        owner_fqn, method, ..
+                    } => {
+                        forced_tag_symbol = Some(mir_analyzer::Name::method(
+                            owner_fqn.as_str(),
+                            method.as_str(),
+                        ));
+                    }
+                }
+            }
+
             // Bare keyword tokens (`final`, `readonly`, `abstract`, ...) and
             // documentation-only PHPDoc tokens (`@param`'s tag name, a
             // `@template` parameter name, a doc `$var` name, ...) are never
@@ -411,7 +493,8 @@ impl Backend {
             // (e.g. a class) can otherwise map the offset to that entity's
             // real symbol, triggering a full reference search from a token
             // that was never meant to be searchable.
-            if is_unresolvable_bareword_at(&source, position, &word) {
+            if forced_tag_symbol.is_none() && is_unresolvable_bareword_at(&source, position, &word)
+            {
                 return Ok(None);
             }
 
@@ -544,8 +627,6 @@ impl Backend {
             // - class/static property declarations (var_spans empty)
             // - any other $word the scope walker didn't find
 
-            let doc_opt = self.get_doc(uri);
-
             // Usage-site cursor: mir's per-file analysis already resolved the
             // symbol under the cursor (receiver types, aliases, namespaces) —
             // its `ReferenceKind` maps 1:1 onto the index key. Waits and
@@ -560,12 +641,16 @@ impl Backend {
             // context and resolve the owner/target FQN.
             let (word, kind, constant_owner) =
                 resolve_reference_symbol(doc_opt.as_ref(), &source, position, word);
-            let symbol = match usage_symbol {
-                Some(sym) => sym,
-                None => match build_mir_symbol(&word, kind, None, constant_owner.is_some()) {
+            let symbol = if let Some(forced) = forced_tag_symbol {
+                forced
+            } else {
+                match usage_symbol {
                     Some(sym) => sym,
-                    None => return Ok(None),
-                },
+                    None => match build_mir_symbol(&word, kind, None, constant_owner.is_some()) {
+                        Some(sym) => sym,
+                        None => return Ok(None),
+                    },
+                }
             };
 
             // Candidate scope: visibility narrowing for private/protected
@@ -705,6 +790,21 @@ impl Backend {
                             locations.extend(self.workspace_decl_locations(&symbol, &word).await);
                             dedup_ref_locations(&mut locations);
                         }
+                        if self
+                            .apply_usage_virtual_method_merge(
+                                uri,
+                                doc_opt.as_ref(),
+                                &source,
+                                position,
+                                &word,
+                                &symbol,
+                                &mut locations,
+                                include_declaration,
+                            )
+                            .await?
+                        {
+                            return Ok((!locations.is_empty()).then_some(locations));
+                        }
                         return Ok((!locations.is_empty()).then_some(locations));
                     }
                 }
@@ -746,6 +846,26 @@ impl Backend {
                     )
                     .await?;
             }
+            // Usage-site cursor on a `X::member` static call (`Db::name(`):
+            // when the literal class side resolves to a class documenting the
+            // member as an `@method` virtual method, the scan's workspace-wide
+            // static-call sites are authoritative. Shared with the partial-
+            // result streaming path so a partialResultToken never skips it.
+            if self
+                .apply_usage_virtual_method_merge(
+                    uri,
+                    doc_opt.as_ref(),
+                    &source,
+                    position,
+                    &word,
+                    &symbol,
+                    &mut locations,
+                    include_declaration,
+                )
+                .await?
+            {
+                return Ok((!locations.is_empty()).then_some(locations));
+            }
             locations.extend(self.extra_reference_locations(&symbol, &files).await?);
             dedup_ref_locations(&mut locations);
             if include_declaration {
@@ -757,6 +877,448 @@ impl Backend {
             Ok((!locations.is_empty()).then_some(locations))
         })
         .await
+    }
+
+    /// Merge the workspace-wide static-call scan for a virtual method into a
+    /// usage-site cursor's reference set. Shared by the authoritative path and
+    /// the partial-result streaming path (which returns early, so it must call
+    /// this too). Returns `true` when the cursor is a virtual-method call and
+    /// `locations` was updated; `false` leaves the ordinary real-method
+    /// references untouched. Real methods win: the shared resolver returns
+    /// `RealMethod` when the host hierarchy really declares the method.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_usage_virtual_method_merge(
+        &self,
+        request_uri: &Uri,
+        doc: Option<&Arc<ParsedDoc>>,
+        source: &str,
+        position: Position,
+        word: &str,
+        symbol: &mir_analyzer::Name,
+        locations: &mut Vec<Location>,
+        include_declaration: bool,
+    ) -> Result<bool> {
+        if class_before_double_colon(source, position).is_none() {
+            return Ok(false);
+        }
+        let Some(doc) = doc else { return Ok(false) };
+        let Some(DocblockMethodTarget::Virtual(target)) = self
+            .resolve_docblock_usage_target(doc, source, position, word)
+            .await
+        else {
+            return Ok(false);
+        };
+        let scan_locations = self
+            .virtual_method_call_site_locations(request_uri, &target)
+            .await?;
+        let name_keyed_only = matches!(
+            symbol,
+            mir_analyzer::Name::Method { class, .. } if class.is_empty()
+        );
+        if name_keyed_only {
+            locations.clear();
+        }
+        locations.extend(scan_locations);
+        if include_declaration && let Some((decl_uri, decl_range)) = &target.decl {
+            // Drop any old zero-width tag-line placeholder on the
+            // declaration's line before adding the exact token range; the
+            // declaration row must never stay a 20:0..0 anchor.
+            locations.retain(|loc| {
+                !(loc.uri.as_str() == decl_uri.as_str()
+                    && loc.range.start.line == decl_range.start.line
+                    && loc.range.start == loc.range.end)
+            });
+            if !locations
+                .iter()
+                .any(|loc| loc.uri.as_str() == decl_uri.as_str() && loc.range == *decl_range)
+            {
+                locations.push(Location {
+                    uri: decl_uri.clone(),
+                    range: *decl_range,
+                });
+            }
+        }
+        dedup_ref_locations(locations);
+        Ok(true)
+    }
+
+    /// Collect the reference set for a docblock `@method` virtual method: the
+    /// exact `@method` method-name token (`include_declaration`, the same flag
+    /// semantics as mir's declaration token) plus every `Owner::method(...)`
+    /// static call site whose class side resolves to the host class through
+    /// each file's own `use` imports and namespace
+    /// (`docblock_method_refs::scan_static_call_sites`; dynamic `->method(...)`
+    /// calls are out of scope there). Runs on the blocking pool like every
+    /// other workspace-walking path; the substring gate keeps files without
+    /// `::`/a mention at `contains` cost.
+    pub(crate) async fn virtual_method_reference_locations(
+        &self,
+        request_uri: &Uri,
+        target: &crate::navigation::docblock_method_refs::VirtualMethodTarget,
+        include_declaration: bool,
+    ) -> Result<Option<Vec<Location>>> {
+        let mut locations = Vec::new();
+        if include_declaration && let Some((decl_uri, decl_range)) = &target.decl {
+            locations.push(Location {
+                uri: decl_uri.clone(),
+                range: *decl_range,
+            });
+        }
+        locations.extend(
+            self.virtual_method_call_site_locations(request_uri, target)
+                .await?,
+        );
+        dedup_ref_locations(&mut locations);
+        Ok((!locations.is_empty()).then_some(locations))
+    }
+
+    /// Just the scanned `Owner::method(...)` static call sites of a virtual
+    /// method (no declaration row) — the mergeable part for a usage-site
+    /// cursor, where mir may already contribute a declaration row and partial
+    /// typed postings.
+    async fn virtual_method_call_site_locations(
+        &self,
+        request_uri: &Uri,
+        target: &crate::navigation::docblock_method_refs::VirtualMethodTarget,
+    ) -> Result<Vec<Location>> {
+        let docs = Arc::clone(&self.docs);
+        let request_file: Arc<str> = Arc::from(request_uri.as_str());
+        let owner = target.owner_fqn.clone();
+        let method = target.method.clone();
+        let tuples = tokio::task::spawn_blocking(move || {
+            let mut files: Vec<Arc<str>> = Vec::new();
+            docs.with_all_indexes(|all_indexes| {
+                files.extend(all_indexes.iter().map(|(uri, _)| Arc::from(uri.as_str())));
+            });
+            // The requesting file mirrors its live buffer — keep it in scope
+            // even when the workspace index hasn't swept it into its list yet.
+            if !files.iter().any(|f| f.as_ref() == request_file.as_ref()) {
+                files.push(request_file);
+            }
+            let mut out: Vec<(Arc<str>, u32, u32, u32)> = Vec::new();
+            for file in files {
+                let Ok(uri) = file.parse::<Uri>() else {
+                    continue;
+                };
+                let Some(text) = docs.source_text(&uri) else {
+                    continue;
+                };
+                for (line, start, end) in
+                    crate::navigation::docblock_method_refs::scan_static_call_sites(
+                        &text, &owner, &method,
+                    )
+                {
+                    out.push((file.clone(), line, start, end));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+        Ok(tuples
+            .into_iter()
+            .filter_map(session_tuple_to_location)
+            .collect())
+    }
+
+    /// Branch A — cursor on a class-docblock `@method` tag's method-name token.
+    /// Real methods always win: if the host class (or anything it inherits /
+    /// uses / implements / mixes in) really declares a same-named method, the
+    /// result is that real declaration instead of the PHPDoc tag.
+    pub(crate) async fn resolve_docblock_tag_target(
+        &self,
+        uri: &Uri,
+        doc: &Arc<ParsedDoc>,
+        position: Position,
+        word: &str,
+    ) -> Option<DocblockMethodTarget> {
+        let (owner_fqn, tag_range) =
+            crate::navigation::docblock_method_refs::docblock_virtual_method_at(
+                doc, position, word,
+            )?;
+        let wi = self.workspace_index_async().await;
+        if let Some(location) = self.find_real_method_location(&wi, &owner_fqn, word) {
+            return Some(DocblockMethodTarget::RealMethod {
+                location,
+                owner_fqn,
+                method: word.to_string(),
+            });
+        }
+        Some(DocblockMethodTarget::Virtual(
+            crate::navigation::docblock_method_refs::VirtualMethodTarget {
+                owner_fqn,
+                method: word.to_string(),
+                decl: Some((uri.clone(), tag_range)),
+            },
+        ))
+    }
+
+    /// Branch B — a usage-site cursor right of a `::` (`Db::name(`): resolve
+    /// the literal `Class::` text the way PHP resolves it in this file
+    /// (`\` absolute names, `use` imports/aliases/group imports, same
+    /// namespace), verify the host class documents the method as `@method`
+    /// in the workspace index, and then apply the real-method priority check.
+    /// A real method anywhere in the host's hierarchy wins over the virtual
+    /// tag; an ordinary method with no `@method` tag at all never enters this
+    /// branch. `self::` / `static::` / `parent::` keep their existing
+    /// pipeline.
+    pub(crate) async fn resolve_docblock_usage_target(
+        &self,
+        doc: &Arc<ParsedDoc>,
+        source: &str,
+        position: Position,
+        word: &str,
+    ) -> Option<DocblockMethodTarget> {
+        let raw = class_before_double_colon(source, position)?;
+        if matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "self" | "static" | "parent"
+        ) {
+            return None;
+        }
+        // Only a real call shape (`Class::name(...)`) — not a constant/member
+        // access (`echo Db::name;`) — may resolve to the virtual method.
+        let word_range = crate::text::word_range_at(source, position)?;
+        let view = doc.view();
+        let offset = view.byte_of_position(position);
+        let call_end = view.byte_of_position(word_range.end) as usize;
+        let after_call = source.get(call_end..)?;
+        if !after_call
+            .trim_start_matches(char::is_whitespace)
+            .starts_with('(')
+        {
+            return None;
+        }
+        // The cursor must sit on this exact identifier token, not inside a
+        // string, comment, heredoc/nowdoc body, inline HTML or variable token.
+        if !crate::navigation::docblock_method_refs::cursor_on_identifier_token(
+            source, offset, word,
+        ) {
+            return None;
+        }
+        let imports = doc.file_imports();
+        let owner_fqn = crate::navigation::moniker::resolve_fqn(doc, &raw, &imports)
+            .trim_start_matches('\\')
+            .to_string();
+        let wi = self.workspace_index_async().await;
+        let (decl_uri, decl_range) = self.find_doc_method_decl(&wi, &owner_fqn, word)?;
+        if let Some(location) = self.find_real_method_location(&wi, &owner_fqn, word) {
+            return Some(DocblockMethodTarget::RealMethod {
+                location,
+                owner_fqn,
+                method: word.to_string(),
+            });
+        }
+        Some(DocblockMethodTarget::Virtual(
+            crate::navigation::docblock_method_refs::VirtualMethodTarget {
+                owner_fqn,
+                method: word.to_string(),
+                decl: Some((decl_uri, decl_range)),
+            },
+        ))
+    }
+
+    /// Shared target-resolution entry for both cursor shapes: Branch A
+    /// (cursor on an `@method` tag token) first, then Branch B (cursor on a
+    /// literal `Class::method(...)` static call). Returns either the real
+    /// method declaration that must win, or the `@method` virtual target.
+    pub(crate) async fn resolve_docblock_method_target(
+        &self,
+        uri: &Uri,
+        doc: Option<&Arc<ParsedDoc>>,
+        source: &str,
+        position: Position,
+        word: &str,
+    ) -> Option<DocblockMethodTarget> {
+        let doc = doc?;
+        if let Some(target) = self
+            .resolve_docblock_tag_target(uri, doc, position, word)
+            .await
+        {
+            return Some(target);
+        }
+        self.resolve_docblock_usage_target(doc, source, position, word)
+            .await
+    }
+
+    /// Shared navigation result (goto-definition and goto-declaration): the
+    /// precise Location to jump to, whether it is the real method declaration
+    /// or the `@method` tag's method-name token.
+    pub(crate) async fn resolve_docblock_method_navigation(
+        &self,
+        uri: &Uri,
+        doc: Option<&Arc<ParsedDoc>>,
+        source: &str,
+        position: Position,
+        word: &str,
+    ) -> Option<Location> {
+        match self
+            .resolve_docblock_method_target(uri, doc, source, position, word)
+            .await?
+        {
+            DocblockMethodTarget::RealMethod { location, .. } => Some(location),
+            DocblockMethodTarget::Virtual(target) => {
+                let (decl_uri, decl_range) = target.decl?;
+                Some(Location {
+                    uri: decl_uri,
+                    range: decl_range,
+                })
+            }
+        }
+    }
+
+    /// Resolve a class-like declaration in the workspace index by exact FQN
+    /// (case-insensitive). Uses mir's FQN index fast path and falls back to a
+    /// linear workspace-index scan when mir hasn't committed the class yet.
+    fn lookup_class_in_index<'a>(
+        &self,
+        wi: &'a crate::db::workspace_index::WorkspaceIndexData,
+        fqn: &str,
+    ) -> Option<(&'a Uri, &'a crate::index::file_index::ClassDef)> {
+        let trimmed = fqn.trim_start_matches('\\');
+        if let Some(class_ref) = self.docs.resolve_class_ref_by_fqn(wi, trimmed)
+            && let Some(found) = wi.at(class_ref)
+        {
+            return Some(found);
+        }
+        for (uri, index) in &wi.files {
+            for cls in &index.classes {
+                if cls
+                    .fqn
+                    .trim_start_matches('\\')
+                    .eq_ignore_ascii_case(trimmed)
+                {
+                    return Some((uri, cls));
+                }
+            }
+        }
+        None
+    }
+
+    /// The real (non-`@method`) method declaration named `method` on
+    /// `owner_fqn` or its `extends`/trait/interface/mixin hierarchy, if any.
+    /// `ClassDef::methods` is the index's real-method list (`@method` entries
+    /// live separately in `doc_methods`), so walking it is exactly the
+    /// "does the host class really have this method?" check. Trait method
+    /// aliases (`use T { original as alias; }`) count as real declarations
+    /// too and resolve to the trait's original method.
+    fn find_real_method_location(
+        &self,
+        wi: &crate::db::workspace_index::WorkspaceIndexData,
+        owner_fqn: &str,
+        method: &str,
+    ) -> Option<Location> {
+        let mut seen = std::collections::HashSet::new();
+        self.find_real_method_in_class(wi, owner_fqn, method, &mut seen)
+    }
+
+    fn find_real_method_in_class(
+        &self,
+        wi: &crate::db::workspace_index::WorkspaceIndexData,
+        class_fqn: &str,
+        method: &str,
+        seen: &mut std::collections::HashSet<(String, String)>,
+    ) -> Option<Location> {
+        let key = (
+            class_fqn.trim_start_matches('\\').to_ascii_lowercase(),
+            method.to_ascii_lowercase(),
+        );
+        if !seen.insert(key) {
+            return None;
+        }
+        let (uri, cls) = self.lookup_class_in_index(wi, class_fqn)?;
+        if let Some(m) = cls
+            .methods
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(method))
+        {
+            let end = m.name_char + m.name.encode_utf16().count() as u32;
+            return Some(Location {
+                uri: uri.clone(),
+                range: Range::new(
+                    Position::new(m.start_line, m.name_char),
+                    Position::new(m.start_line, end),
+                ),
+            });
+        }
+        if let Some(alias) = cls
+            .trait_method_aliases
+            .iter()
+            .find(|a| a.alias.eq_ignore_ascii_case(method))
+        {
+            let trait_fqns: Vec<&str> = match alias.trait_name.as_deref() {
+                Some(t) => vec![t],
+                None => cls.traits.iter().map(|t| t.as_ref()).collect(),
+            };
+            for trait_fqn in trait_fqns {
+                if let Some(loc) =
+                    self.find_real_method_in_class(wi, trait_fqn, &alias.original, seen)
+                {
+                    return Some(loc);
+                }
+            }
+        }
+        // Traits take precedence over an inherited parent method in PHP.
+        for trait_fqn in &cls.traits {
+            if let Some(loc) = self.find_real_method_in_class(wi, trait_fqn, method, seen) {
+                return Some(loc);
+            }
+        }
+        if let Some(parent) = cls.parent.as_deref()
+            && let Some(loc) = self.find_real_method_in_class(wi, parent, method, seen)
+        {
+            return Some(loc);
+        }
+        for interface in &cls.implements {
+            if let Some(loc) = self.find_real_method_in_class(wi, interface, method, seen) {
+                return Some(loc);
+            }
+        }
+        for mixin in &cls.mixins {
+            if let Some(loc) = self.find_real_method_in_class(wi, mixin, method, seen) {
+                return Some(loc);
+            }
+        }
+        None
+    }
+
+    /// The workspace class whose FQN matches `owner` (case-insensitively) and
+    /// whose class docblock carries an `@method` tag naming `method`: its file
+    /// URI and the exact method-name token Range (computed from the salsa
+    /// cached parsed doc via `class_doc_method_range`, since the index's
+    /// `DocMethodEntry` keeps only `start_line` for cache compatibility).
+    fn find_doc_method_decl(
+        &self,
+        wi: &crate::db::workspace_index::WorkspaceIndexData,
+        owner_fqn: &str,
+        method: &str,
+    ) -> Option<(Uri, Range)> {
+        let (uri, cls) = self.lookup_class_in_index(wi, owner_fqn)?;
+        if !cls
+            .fqn
+            .trim_start_matches('\\')
+            .eq_ignore_ascii_case(owner_fqn.trim_start_matches('\\'))
+        {
+            return None;
+        }
+        let doc = self.docs.get_doc_salsa(uri)?;
+        // The index's `doc_methods` row is the fast existence gate. It is
+        // absent when mir skipped a docblock `@method` because the class also
+        // declares a real method of that name (mir keeps the real method and
+        // never adds the virtual duplicate); parse the class docblock directly
+        // in that case so the real-method-priority check still runs instead
+        // of falling through to an unrelated same-named property.
+        let in_index = cls
+            .doc_methods
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(method));
+        if !in_index && !crate::text::contains_ascii_case_insensitive(doc.source(), "@method") {
+            return None;
+        }
+        let range = crate::navigation::docblock_method_refs::class_doc_method_range(
+            &doc, owner_fqn, method, None,
+        )?;
+        Some((uri.clone(), range))
     }
 
     /// Rename via mir's inverted indexes: resolve the symbol under the cursor
@@ -1598,6 +2160,9 @@ mod alias_edge_tests {
             alias_target_in_workspace(&wi, &["alias".to_string()]).as_deref(),
             Some("Vendor\\Real")
         );
-        assert_eq!(alias_target_in_workspace(&wi, &["nomatch".to_string()]), None);
+        assert_eq!(
+            alias_target_in_workspace(&wi, &["nomatch".to_string()]),
+            None
+        );
     }
 }
