@@ -306,6 +306,127 @@ fn completion_signature_and_docstring_for_symbol(
     (Some(signature), docstring)
 }
 
+impl Backend {
+    /// Class-rename augmentation: migrate the class file along its PSR-4
+    /// prefix (strict whitelist — see
+    /// `editing::rename_psr4::class_file_migration`) and sync docblock and
+    /// string FQN spellings workspace-wide, the two channels mir's posting
+    /// lists don't index. Leaves `edit` untouched unless the cursor resolves
+    /// to a class-like declared in the workspace.
+    async fn augment_class_rename(
+        &self,
+        uri: &Uri,
+        position: Position,
+        word: &str,
+        new_name: &str,
+        edit: &mut WorkspaceEdit,
+    ) {
+        let Some(doc) = self.get_doc(uri) else {
+            return;
+        };
+        let Some(old_fqn) = crate::editing::rename_psr4::class_fqn_at(&doc, position, word) else {
+            return;
+        };
+        let old = old_fqn.trim_start_matches('\\').to_string();
+        let Some(new_fqn) = crate::editing::rename_psr4::renamed_fqn(&old_fqn, new_name) else {
+            return;
+        };
+        let symbol = mir_analyzer::Name::class(old.clone());
+        let files = self.docs.reference_candidate_files(&symbol);
+        let docs = Arc::clone(&self.docs);
+        let roots = (*self.root_paths.load_full()).clone();
+        let (old_task, new_fqn_task, new_name_task) = (old, new_fqn, new_name.to_string());
+        // Parsing every candidate file is blocking work — same offload shape
+        // as the reference-lookup paths.
+        let (extra, migration) = self
+            .blocking("rename", move || {
+                // Only class-likes move files or need the FQN sync; functions,
+                // constants, methods and properties fall out here.
+                if docs.find_class_like(&old_task).is_none() {
+                    return (HashMap::new(), None);
+                }
+                let old_needle = old_task.trim_start_matches('\\').to_string();
+                let old_lower = old_needle.to_ascii_lowercase();
+                let short_lower = crate::text::fqn_short_name(&old_needle).to_ascii_lowercase();
+                let mut extra: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+                for file in &files {
+                    let Ok(file_uri) = file.parse::<Uri>() else {
+                        continue;
+                    };
+                    // Cheap needle gate before reaching for the parser.
+                    let Some(text) = docs.source_text(&file_uri) else {
+                        continue;
+                    };
+                    let hay = text.to_ascii_lowercase();
+                    if !hay.contains(&old_lower) && !hay.contains(&short_lower) {
+                        continue;
+                    }
+                    let Some(candidate) = docs.get_doc_salsa(&file_uri) else {
+                        continue;
+                    };
+                    let edits = crate::editing::rename_psr4::fqn_sync_edits(
+                        &candidate,
+                        &old_needle,
+                        &new_fqn_task,
+                    );
+                    if !edits.is_empty() {
+                        extra.insert(file_uri, edits);
+                    }
+                }
+                let entries = crate::editing::rename_psr4::project_psr4_entries(&roots);
+                let migration = crate::editing::rename_psr4::class_file_migration(
+                    &entries,
+                    &old_task,
+                    &new_name_task,
+                )
+                .filter(|(old_path, _)| old_path.is_file());
+                (extra, migration)
+            })
+            .await
+            .unwrap_or_default();
+
+        // Merge the docblock/string edits into the reference edit; per-file
+        // sort+dedup keeps every edit list non-overlapping.
+        for (file_uri, mut file_edits) in extra {
+            let list = edit
+                .changes
+                .get_or_insert_with(HashMap::new)
+                .entry(file_uri)
+                .or_default();
+            list.append(&mut file_edits);
+            crate::editing::rename::sort_and_dedup_edits(list);
+        }
+        // The file move rides `documentChanges`, which needs both the
+        // `documentChanges` and the `rename` resource-operation capabilities;
+        // otherwise the edit stays `changes`-only and the migration is
+        // dropped (never applied blind).
+        if let Some((old_path, new_path)) = migration
+            && self.client_accepts_rename_operations()
+        {
+            crate::editing::rename_psr4::with_file_rename(edit, &old_path, &new_path);
+        }
+    }
+
+    /// Whether the client accepts `documentChanges` carrying file-rename
+    /// resource operations: both `workspace.workspaceEdit.documentChanges`
+    /// and a `resourceOperations` list containing `rename` must be declared,
+    /// or `WorkspaceEdit::changes` keeps plain text edits only.
+    fn client_accepts_rename_operations(&self) -> bool {
+        self.client_capabilities
+            .load()
+            .workspace
+            .as_ref()
+            .and_then(|w| w.workspace_edit.as_ref())
+            .is_some_and(|we| {
+                we.document_changes.unwrap_or(false)
+                    && we
+                        .resource_operations
+                        .as_ref()
+                        .is_some_and(|ops| ops.contains(&ResourceOperationKind::Rename))
+            })
+    }
+}
+
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         self.handle_initialize(params).await
@@ -1256,6 +1377,20 @@ impl LanguageServer for Backend {
                 let new = params.new_name.trim_start_matches('$');
                 let arg_edits = self.promoted_param_named_arg_edits(edit, old, new).await;
                 merge_rename_edits(edit, arg_edits);
+            }
+            // Class renames also move the class file along its PSR-4 prefix
+            // and sync docblock/string FQN spellings — channels mir's
+            // postings never cover (see `editing::rename_psr4`). No-op unless
+            // the cursor names a class-like mapping onto one project entry.
+            if let Some(edit) = edit.as_mut() {
+                self.augment_class_rename(
+                    uri,
+                    position,
+                    word.trim_start_matches('$'),
+                    &params.new_name,
+                    edit,
+                )
+                .await;
             }
             Ok(edit)
         })

@@ -5,6 +5,7 @@ pub mod formatting;
 pub mod on_type_format;
 pub mod organize_imports;
 pub mod rename;
+pub mod rename_psr4;
 pub mod selection_range;
 pub mod signature_help;
 #[cfg(not(target_family = "wasm"))]

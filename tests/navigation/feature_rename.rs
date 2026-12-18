@@ -260,6 +260,7 @@ async fn rename_class_edits_all_dependents() {
 
         // src/Service/Registry.php
         4:14-4:18 → "Account"
+        8:13-8:17 → "Account"
         11:29-11:33 → "Account""#]]
     .assert_eq(&snap);
 }
