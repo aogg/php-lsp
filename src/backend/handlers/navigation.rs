@@ -266,6 +266,38 @@ impl Backend {
                 }
             }
 
+            // `class_alias(original, alias)` edges — the last fallback, below
+            // every explicit channel above (mir, same-file match, workspace
+            // index, PSR-4, `use` imports): an alias can never shadow a real
+            // declaration because it is only consulted after all of them
+            // missed. The word (bare short name or qualified path) is
+            // resolved the way PHP would — cursor file's `use` imports and
+            // namespace — then matched against the lowercased aliased FQNs
+            // recorded in any indexed file's `FileIndex`
+            // (`crate::index::class_alias_edges`).
+            if let Some(word) = word_at_position(&source, position) {
+                let imports = crate::navigation::references::collect_class_imports(&doc);
+                let resolved = crate::navigation::moniker::resolve_fqn(&doc, &word, &imports);
+                let mut candidates = vec![resolved.to_ascii_lowercase()];
+                let bare = word.trim_start_matches('\\').to_ascii_lowercase();
+                if !candidates.contains(&bare) {
+                    candidates.push(bare);
+                }
+                let wi_task = Arc::clone(&wi);
+                let alias_target = self
+                    .blocking_gated(super::super::debug_gate::GATE_GOTO_DEFINITION, move || {
+                        alias_target_in_workspace(&wi_task, &candidates)
+                    })
+                    .await;
+                if let Some(original) = alias_target.flatten()
+                    && let Some(loc) = self
+                        .class_fqn_goto_location(original.trim_start_matches('\\'), &doc, uri)
+                        .await
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
+                }
+            }
+
             Ok(None)
         })
         .await
@@ -1426,6 +1458,23 @@ fn expand_alias_prefix(word: &str, imports: &std::collections::HashMap<String, S
     word.to_string()
 }
 
+/// First alias edge in the workspace snapshot whose lowercased aliased FQN
+/// matches one of `candidates`, returning the original class FQN (case as
+/// written in the `class_alias` call). Pure so the unit tests below can pin
+/// the edge/declaration coexistence contract on a synthetic snapshot.
+fn alias_target_in_workspace(
+    wi: &crate::db::workspace_index::WorkspaceIndexData,
+    candidates: &[String],
+) -> Option<String> {
+    wi.files.iter().find_map(|(_, index)| {
+        index
+            .class_alias_aliases
+            .iter()
+            .find(|edge| candidates.iter().any(|c| c.as_str() == edge.alias.as_ref()))
+            .map(|edge| edge.original.to_string())
+    })
+}
+
 /// The class name's range from its index row — `start_line` + `name_char`
 /// are both precomputed by `FileIndex`, so no doc parse is needed.
 fn class_index_location(
@@ -1474,4 +1523,54 @@ fn resolve_parent_construct_class(
     let resolved = resolved.trim_start_matches('\\').to_string();
     docs.class_ref_by_fqn(wi, &resolved)?;
     Some(resolved)
+}
+
+#[cfg(test)]
+mod alias_edge_tests {
+    use std::sync::Arc;
+
+    use tower_lsp_server::ls_types::Uri;
+
+    use crate::db::workspace_index::WorkspaceIndexData;
+    use crate::index::file_index::FileIndex;
+
+    use super::alias_target_in_workspace;
+
+    /// The alias fallback runs after every explicit channel, so a word that
+    /// IS a declared class resolves through the workspace index first and the
+    /// edge table can never hijack it. Pins both halves of that contract on
+    /// one synthetic snapshot: the explicit declaration stays visible through
+    /// the index, and the edge is present for words that miss every explicit
+    /// channel — `handle_goto_definition` consults this helper only at the
+    /// end of its chain, after all of those channels returned nothing.
+    #[test]
+    fn explicit_declarations_and_edges_coexist_in_one_snapshot() {
+        let declaring = "<?php\nclass Alias {}\n";
+        let aliasing = "<?php\nclass_alias('Vendor\\Real', 'Alias');\n";
+        let files = vec![
+            (
+                Uri::from_file_path("/w/declaring.php").unwrap(),
+                Arc::new(FileIndex::from_source("file:///w/declaring.php", declaring)),
+            ),
+            (
+                Uri::from_file_path("/w/aliasing.php").unwrap(),
+                Arc::new(FileIndex::from_source("file:///w/aliasing.php", aliasing)),
+            ),
+        ];
+        let wi = WorkspaceIndexData::from_files(files);
+
+        // The explicit channel answers for the word on its own…
+        assert_eq!(
+            wi.unique_class_fqn_by_short_name("Alias"),
+            Some("Alias"),
+            "an explicit class Alias must stay resolvable through the index"
+        );
+        // …while the alias target stays available for words no explicit
+        // channel resolved.
+        assert_eq!(
+            alias_target_in_workspace(&wi, &["alias".to_string()]).as_deref(),
+            Some("Vendor\\Real")
+        );
+        assert_eq!(alias_target_in_workspace(&wi, &["nomatch".to_string()]), None);
+    }
 }

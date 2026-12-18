@@ -26,6 +26,12 @@ pub struct FileIndex {
     pub constants: Vec<Box<str>>,
     /// `workspace/symbol` rows, precomputed so a query never re-parses the file.
     pub symbols: Vec<WorkspaceSymbolRow>,
+    /// `class_alias(original, alias)` edges collected from this file's source
+    /// (see [`crate::index::class_alias_edges`]) — goto-definition's alias
+    /// fallback consults the workspace aggregate of these. `#[serde(default)]`
+    /// keeps warm-start disk caches written before this field loadable.
+    #[serde(default)]
+    pub class_alias_aliases: Vec<crate::index::class_alias_edges::ClassAliasEdge>,
 }
 
 /// One flattened `document_symbols` entry, as `workspace/symbol` reports it.
@@ -210,12 +216,49 @@ impl SameDeclarations for FileIndex {
             classes,
             constants,
             symbols: _,
+            class_alias_aliases,
         } = self;
         *namespace == other.namespace
             && functions.same_declarations(&other.functions)
-            && classes.same_declarations(&other.classes)
+            && same_declarations_unordered(&classes, &other.classes, |c| c.fqn.to_string())
             && *constants == other.constants
+            && alias_edges_unchanged(class_alias_aliases, &other.class_alias_aliases)
     }
+}
+
+/// Alias-edge equality that ignores source positions (the `line` field):
+/// adding or retargeting a `class_alias` call counts as a declaration-level
+/// change, a pure line shift doesn't.
+fn alias_edges_unchanged(
+    a: &[crate::index::class_alias_edges::ClassAliasEdge],
+    b: &[crate::index::class_alias_edges::ClassAliasEdge],
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.alias == y.alias && x.original == y.original)
+}
+
+/// Order-insensitive slice equality: declarations pair up by `key`, since a
+/// pure reorder doesn't change what the index knows. Needed for `classes`
+/// because mir synthesizes a class per `class_alias` alias, so moving the
+/// call moves the synthesized entry past its neighbors while every
+/// declaration stays identical.
+fn same_declarations_unordered<T: SameDeclarations>(
+    a: &[T],
+    b: &[T],
+    key: impl Fn(&T) -> String,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut left: Vec<(&T, String)> = a.iter().map(|t| (t, key(t))).collect();
+    let mut right: Vec<(&T, String)> = b.iter().map(|t| (t, key(t))).collect();
+    left.sort_by(|x, y| x.1.cmp(&y.1));
+    right.sort_by(|x, y| x.1.cmp(&y.1));
+    left.iter()
+        .zip(right)
+        .all(|((x, _), (y, _))| x.same_declarations(y))
 }
 
 impl SameDeclarations for FunctionDef {
@@ -362,6 +405,21 @@ impl FileIndex {
                 .iter()
                 .map(|(name, _)| short_name(name).into())
                 .collect(),
+            // Collected straight from the source text on every (re)build —
+            // this is the whole invalidation story: any edit that changes the
+            // class_alias calls changes `source`, which rebuilds this index.
+            // The substring gate keeps files that never mention
+            // `class_alias` on the old cost path (the import scan below only
+            // exists to resolve `::class` arguments, so it's skipped too).
+            class_alias_aliases: if source.contains("class_alias") {
+                crate::index::class_alias_edges::scan(
+                    source,
+                    slice.namespace.as_deref(),
+                    &crate::index::use_imports::import_alias_pairs(source),
+                )
+            } else {
+                Vec::new()
+            },
             ..FileIndex::default()
         };
         let mut namespace_rows: Vec<(Box<str>, u32)> = Vec::new();

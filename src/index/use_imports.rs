@@ -18,6 +18,45 @@ pub(crate) fn imported_names(source: &str) -> Vec<String> {
     out
 }
 
+/// `(alias, imported)` pairs from `source`'s `use` statements, both sides
+/// lowercased without a leading `\\`: the `as` alias when one was written,
+/// else the imported name's last segment. Feeds `class_alias` argument
+/// resolution (`FB::class` after `use Foo\\Bar as FB;` must become
+/// `Foo\\Bar`). Function/const imports are included, matching
+/// [`imported_names`]' over-match policy.
+pub(crate) fn import_alias_pairs(source: &str) -> Vec<(String, String)> {
+    let mut tokens = Tokens::new(source);
+    let mut out = Vec::new();
+    while let Some(kind) = tokens.kind() {
+        tokens.bump();
+        if kind == TokenKind::Use && tokens.kind() != Some(TokenKind::LeftParen) {
+            use_statement(&mut tokens, &mut out);
+        }
+    }
+    out
+}
+
+/// Sink for the items of one `use` statement group, so [`imported_names`]
+/// and [`import_alias_pairs`] share the same statement parser.
+trait UseSink {
+    /// One imported item: `name` is the imported (lowercased) name, `alias`
+    /// the `as` alias when one was written.
+    fn push_item(&mut self, name: String, alias: Option<String>);
+}
+
+impl UseSink for Vec<String> {
+    fn push_item(&mut self, name: String, _alias: Option<String>) {
+        self.push(name);
+    }
+}
+
+impl UseSink for Vec<(String, String)> {
+    fn push_item(&mut self, name: String, alias: Option<String>) {
+        let alias = alias.unwrap_or_else(|| name.rsplit('\\').next().unwrap_or(&name).to_string());
+        self.push((alias, name));
+    }
+}
+
 /// Whether an import of `imported` can name `target` (both lowercased, no
 /// leading `\`): the import is the target itself or one of its namespaces,
 /// as in `use Foo\Bar;` followed by `Bar\Baz`.
@@ -27,7 +66,7 @@ pub(crate) fn import_reaches(imported: &str, target: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
 
-fn use_statement(tokens: &mut Tokens<'_>, out: &mut Vec<String>) {
+fn use_statement<T: UseSink>(tokens: &mut Tokens<'_>, out: &mut T) {
     skip_kind_modifier(tokens);
     loop {
         let Some(name) = tokens.name() else { return };
@@ -36,8 +75,9 @@ fn use_statement(tokens: &mut Tokens<'_>, out: &mut Vec<String>) {
             loop {
                 skip_kind_modifier(tokens);
                 let Some(member) = tokens.name() else { return };
-                out.push(format!("{}\\{member}", name.trim_end_matches('\\')));
-                skip_alias(tokens);
+                let member_name = format!("{}\\{member}", name.trim_end_matches('\\'));
+                let alias = skip_alias(tokens);
+                out.push_item(member_name, alias);
                 match tokens.kind() {
                     Some(TokenKind::Comma) => tokens.bump(),
                     Some(TokenKind::RightBrace) => {
@@ -52,8 +92,8 @@ fn use_statement(tokens: &mut Tokens<'_>, out: &mut Vec<String>) {
                 }
             }
         } else {
-            out.push(name);
-            skip_alias(tokens);
+            let alias = skip_alias(tokens);
+            out.push_item(name, alias);
         }
         if tokens.kind() == Some(TokenKind::Comma) {
             tokens.bump();
@@ -69,13 +109,17 @@ fn skip_kind_modifier(tokens: &mut Tokens<'_>) {
     }
 }
 
-fn skip_alias(tokens: &mut Tokens<'_>) {
+/// Skips an `as Alias` clause, returning the lowercased alias when one was
+/// written.
+fn skip_alias(tokens: &mut Tokens<'_>) -> Option<String> {
     if tokens.kind() == Some(TokenKind::As) {
         tokens.bump();
-        if tokens.segment().is_some() {
+        if let Some(text) = tokens.segment() {
             tokens.bump();
+            return Some(text.to_ascii_lowercase());
         }
     }
+    None
 }
 
 /// Comment-free token cursor over `source`.
@@ -198,5 +242,33 @@ mod tests {
         assert!(import_reaches("foo\\bar", "foo\\bar\\baz"));
         assert!(!import_reaches("foo\\ba", "foo\\bar\\baz"));
         assert!(!import_reaches("foo\\bar\\baz\\qux", "foo\\bar\\baz"));
+    }
+
+    #[test]
+    fn alias_pairs_use_the_as_alias_or_the_last_segment() {
+        assert_eq!(
+            import_alias_pairs(
+                "<?php\nuse Foo\\Bar;\nuse Foo\\Baz as B;\nuse \\Root\\Qux as Q, LogicException;\nuse function App\\Util\\helper;\nuse const App\\MAX;\n"
+            ),
+            [
+                ("bar".to_string(), "foo\\bar".to_string()),
+                ("b".to_string(), "foo\\baz".to_string()),
+                ("q".to_string(), "root\\qux".to_string()),
+                ("logicexception".to_string(), "logicexception".to_string()),
+                ("helper".to_string(), "app\\util\\helper".to_string()),
+                ("max".to_string(), "app\\max".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn alias_pairs_expand_group_members_with_their_prefix() {
+        assert_eq!(
+            import_alias_pairs("<?php\nuse Foo\\{Bar, Sub\\Baz as B};\n"),
+            [
+                ("bar".to_string(), "foo\\bar".to_string()),
+                ("b".to_string(), "foo\\sub\\baz".to_string()),
+            ]
+        );
     }
 }
