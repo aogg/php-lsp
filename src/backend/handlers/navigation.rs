@@ -59,6 +59,33 @@ impl Backend {
             if let Some(loc) = laravel_loc {
                 return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
             }
+            // Framework-agnostic relation-string jump (`$product->with('user')`,
+            // `Product::with('order')`): the cursor sits inside a string
+            // literal, which no symbol channel below can resolve, so this runs
+            // right after the Laravel string-key channel. No framework flag
+            // gates it — the trigger is the call name being an ORM relation
+            // word *and* the receiver class actually declaring (or inheriting,
+            // or `@mixin`-ing) a same-named method; anything else returns None
+            // and falls through. See `navigation::relation_string`.
+            {
+                let docs = Arc::clone(&self.docs);
+                let uri_task = uri.clone();
+                let doc_task = Arc::clone(&doc);
+                let located = self
+                    .blocking_gated(super::super::debug_gate::GATE_GOTO_DEFINITION, move || {
+                        crate::navigation::relation_string::relation_definition(
+                            &docs, &uri_task, &doc_task, position,
+                        )
+                    })
+                    .await;
+                if let Some(Ok(Some(mut locations))) = located {
+                    return Ok(Some(if locations.len() == 1 {
+                        GotoDefinitionResponse::Scalar(locations.remove(0))
+                    } else {
+                        GotoDefinitionResponse::Array(locations)
+                    }));
+                }
+            }
             // Bare keyword tokens (`final`, `readonly`, `public`, `string`, ...)
             // are never a resolvable symbol. Bail out before any of the
             // fallbacks below run — in particular the workspace-index lookup

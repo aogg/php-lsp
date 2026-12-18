@@ -7,6 +7,7 @@ pub mod moniker;
 #[cfg(not(target_family = "wasm"))]
 pub mod reference_extras;
 pub mod references;
+pub mod relation_string;
 pub mod symbols;
 pub mod type_definition;
 pub mod type_hierarchy;

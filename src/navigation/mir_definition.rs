@@ -115,7 +115,11 @@ pub fn mir_class_locations(
     Ok(locations)
 }
 
-fn to_lsp_location(
+/// mir declaration site → LSP `Location` (row converted to UTF-16 columns,
+/// method symbols narrowed to the declared name token). Shared with the
+/// relation-string channel, which resolves `(class, method)` pairs the same
+/// way.
+pub(crate) fn to_lsp_location(
     docs: &DocumentStore,
     name: &Name,
     file: &str,

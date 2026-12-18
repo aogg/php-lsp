@@ -27,6 +27,8 @@ mod feature_moniker;
 mod feature_references;
 #[path = "navigation/feature_references_imports.rs"]
 mod feature_references_imports;
+#[path = "navigation/feature_relation_string.rs"]
+mod feature_relation_string;
 #[path = "navigation/feature_rename.rs"]
 mod feature_rename;
 #[path = "navigation/feature_type_definition.rs"]
