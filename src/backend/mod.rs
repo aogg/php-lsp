@@ -663,6 +663,11 @@ async fn compute_dependent_publishes_owned(
             class_issues_by_file.entry(file).or_default().push(issue);
         }
 
+        // One aggregate workspace index for the whole sweep: the
+        // class-existence verdicts below are re-checked against it (see
+        // `retain_unresolved_class_diagnostics` in
+        // `analysis::semantic_diagnostics`).
+        let wi = docs.get_workspace_index_salsa();
         let mut out: Vec<(Uri, Vec<Diagnostic>)> = Vec::with_capacity(dependents.len());
         for (url, analysis) in dependents {
             let parse = open_files.parse_diagnostics(&url).unwrap_or_default();
@@ -675,11 +680,19 @@ async fn compute_dependent_publishes_owned(
                 issues.extend(extra);
             }
             let source = docs.source_text(&url);
-            let semantic = crate::analysis::semantic_diagnostics::issues_to_diagnostics(
-                &issues,
-                source.as_deref().unwrap_or_default(),
-                &diag_cfg,
-            );
+            let semantic =
+                crate::analysis::semantic_diagnostics::retain_unresolved_class_diagnostics(
+                    crate::analysis::semantic_diagnostics::issues_to_diagnostics(
+                        &issues,
+                        source.as_deref().unwrap_or_default(),
+                        &diag_cfg,
+                    ),
+                    &|class| {
+                        crate::analysis::semantic_diagnostics::class_known_to_workspace(
+                            &docs, &wi, class,
+                        )
+                    },
+                );
             let mut diags = merge_file_diagnostics(parse, semantic);
             diags.extend(crate::laravel::file_diagnostics(
                 &docs,

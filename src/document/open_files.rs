@@ -273,11 +273,28 @@ pub(crate) fn compute_open_file_diagnostics(
         .get_semantic_issues_salsa(uri)
         .map(|issues| {
             let source = docs.source_text(uri);
-            issues_to_diagnostics_gated(
+            let semantic = issues_to_diagnostics_gated(
                 &issues,
                 source.as_deref().unwrap_or_default(),
                 diag_cfg,
                 docs.is_index_ready(),
+            );
+            // mir only models `vendor/<package>` layouts, so classes reached
+            // through composer `install-path` or from project roots it
+            // doesn't know (ThinkPHP's `think\Db`, app models) come back as
+            // "does not exist" even though the workspace index — and
+            // goto-definition — resolve them. Re-check each class-existence
+            // verdict against the index and drop the contradicted ones;
+            // genuinely missing classes and all other diagnostic kinds pass
+            // through untouched. The index is fetched lazily so files without
+            // class-existence diagnostics never pay for it.
+            let wi = std::cell::OnceCell::new();
+            crate::analysis::semantic_diagnostics::retain_unresolved_class_diagnostics(
+                semantic,
+                &|class| {
+                    let wi = wi.get_or_init(|| docs.get_workspace_index_salsa());
+                    crate::analysis::semantic_diagnostics::class_known_to_workspace(docs, wi, class)
+                },
             )
         })
         .unwrap_or_default();
