@@ -13,7 +13,6 @@ use tower_lsp_server::ls_types::*;
 
 use crate::document::ast::ParsedDoc;
 use crate::document::document_store::DocumentStore;
-use crate::navigation::definition::find_declaration_range;
 
 use crate::actions::generate_action::{
     generate_constructor_actions, generate_getters_setters_actions,
@@ -165,11 +164,8 @@ impl Backend {
     }
 
     /// Reuse `slot` if already populated this request; otherwise fetch and
-    /// populate it. Callers MUST reset `slot` to `None` immediately after any
-    /// operation that can lazily ingest a new file (`psr4_goto`) so the next fetch sees the fresh file set — this
-    /// is a lock-count optimization for the common case where no such
-    /// ingestion happens between fallback branches, not an unconditional
-    /// cache.
+    /// populate it — an aggregate-fetch optimization for the common case where
+    /// no file-set change happens between fallback branches.
     pub(super) async fn workspace_index_cached(
         &self,
         slot: &mut Option<Arc<crate::db::workspace_index::WorkspaceIndexData>>,
@@ -199,11 +195,7 @@ impl Backend {
         }
         let (exclude, include) = {
             let cfg = self.config.load();
-            let mut exclude = cfg.exclude_paths.clone();
-            if !cfg.index_vendor && !exclude.iter().any(|p| p == "vendor" || p == "vendor/") {
-                exclude.push("vendor/".to_string());
-            }
-            (exclude, cfg.include_paths.clone())
+            (cfg.exclude_paths.clone(), cfg.include_paths.clone())
         };
         let roots = self.root_paths.load_full();
         tokio::task::spawn_blocking(move || {
@@ -238,11 +230,11 @@ impl Backend {
     pub(super) async fn rescan_roots_after_version_change(&self, roots: &[std::path::PathBuf]) {
         let (exclude_paths, include_paths, max_indexed_files) = {
             let cfg = self.config.load();
-            let mut exclude = cfg.exclude_paths.clone();
-            if !cfg.index_vendor && !exclude.iter().any(|p| p == "vendor" || p == "vendor/") {
-                exclude.push("vendor/".to_string());
-            }
-            (exclude, cfg.include_paths.clone(), cfg.max_indexed_files)
+            (
+                cfg.exclude_paths.clone(),
+                cfg.include_paths.clone(),
+                cfg.max_indexed_files,
+            )
         };
         let extensions = self.config.load().php_file_extensions();
         for root in roots {
@@ -274,8 +266,11 @@ impl Backend {
         .await;
     }
 
-    /// Rebuild the PSR-4 map when composer metadata is among `changed`, and
-    /// the parts of the Laravel index its changes alter.
+    /// Reload optional framework metadata (currently the Laravel index) when
+    /// its files change. Composer metadata never influences the core project
+    /// index: project navigation/resolution is driven solely by the full
+    /// workspace scan, so `composer.json` / `vendor/composer` changes do not
+    /// trigger an index rebuild.
     pub(super) async fn reload_project_metadata(
         &self,
         changed: &[(std::path::PathBuf, FileChangeType)],
@@ -284,31 +279,6 @@ impl Backend {
         if roots.is_empty() {
             return;
         }
-        let inputs: Vec<_> = roots
-            .iter()
-            .map(|root| crate::lang::autoload::Psr4Inputs::new(root))
-            .collect();
-        let psr4_changed = changed
-            .iter()
-            .any(|(p, _)| inputs.iter().any(|i| i.contains(p)));
-        if psr4_changed {
-            let extensions = self.config.load().php_file_extensions();
-            let roots = roots.clone();
-            let psr4 = tokio::task::spawn_blocking(move || {
-                let mut merged = crate::lang::autoload::Psr4Map::empty();
-                for root in &roots {
-                    merged.extend(crate::lang::autoload::Psr4Map::load_with_extensions(
-                        root,
-                        extensions.clone(),
-                    ));
-                }
-                merged
-            })
-            .await;
-            if let Ok(psr4) = psr4 {
-                self.psr4.store(Arc::new(psr4));
-            }
-        }
         let current = self.laravel.load_full();
         let changed = changed.to_vec();
         if let Ok(Some(index)) =
@@ -316,101 +286,6 @@ impl Backend {
         {
             self.laravel.store(Arc::new(index));
         }
-    }
-
-    /// Try to resolve a fully-qualified name via the autoload map (PSR-4, PSR-0, classmap).
-    /// Indexes the file on-demand if it is not already in the document store.
-    pub(super) async fn psr4_goto(&self, fqn: &str) -> Option<Location> {
-        let psr4 = self.psr4.load();
-        let path = psr4.resolve(fqn)?;
-
-        let file_uri = Uri::from_file_path(&path)?;
-
-        // Index on-demand if the file was not picked up by the workspace scan.
-        // Use `get_doc_salsa_any` (ignores open-file gating): after `ingest()`
-        // the file is mirrored but background-only, and the call site needs
-        // the AST regardless of whether the editor has the file open.
-        if self.docs.get_doc_salsa(&file_uri).is_none() {
-            let text = crate::text::decode_source(tokio::fs::read(&path).await.ok()?);
-            self.ingest_if_not_open(file_uri.clone(), &text);
-        }
-
-        let doc = self.docs.get_doc_salsa(&file_uri)?;
-
-        // Classes are declared by their short (unqualified) name, e.g. `class Foo`
-        // not `class App\Services\Foo`.
-        let short_name = fqn.split('\\').next_back()?;
-        // Refine to the declaration like navigation.rs does, but fall back to
-        // the file header instead of dropping the hit: fallback resolutions
-        // from the generated-file layer (autoload.files entries, classmap
-        // targets) can be function-only files with no class declaration to
-        // find, and a file-level jump beats a dead end there.
-        let range = find_declaration_range(&doc, short_name)
-            .unwrap_or_else(|| Range::new(Position::new(0, 0), Position::new(0, 0)));
-
-        Some(Location {
-            uri: file_uri,
-            range,
-        })
-    }
-
-    /// Pre-load via PSR-4 any direct supertypes of `item_fqn` that are not yet
-    /// present in the workspace index, so the next call to `workspace_index_async`
-    /// will include them. Only one level is loaded (direct parents / interfaces);
-    /// the type-hierarchy feature only ever requests one level at a time.
-    /// Returns `true` when at least one new file was ingested.
-    pub(super) async fn ensure_direct_supertypes_loaded(
-        &self,
-        item_fqn: &str,
-        wi: &crate::db::workspace_index::WorkspaceIndexData,
-    ) -> bool {
-        let Some(class_ref) = self.docs.resolve_class_ref_by_fqn(wi, item_fqn) else {
-            return false;
-        };
-
-        let mut ingested = false;
-        {
-            let Some((uri, cls)) = wi.at(class_ref) else {
-                return false;
-            };
-            let Some(doc) = self.docs.get_doc_salsa(uri) else {
-                return false;
-            };
-            let imports = doc.file_imports();
-
-            let mut super_names: Vec<String> = Vec::new();
-            if let Some(p) = &cls.parent {
-                super_names.push(p.as_ref().to_owned());
-            }
-            for iface in &cls.implements {
-                super_names.push(iface.as_ref().to_owned());
-            }
-
-            for name in super_names {
-                let fqn = crate::navigation::moniker::resolve_fqn(&doc, &name, &imports);
-                if self.docs.resolve_class_ref_by_fqn(wi, &fqn).is_some() {
-                    continue;
-                }
-                let path = match self.psr4.load().resolve(&fqn) {
-                    Some(p) => p,
-                    None => continue,
-                };
-                let uri = match Uri::from_file_path(&path) {
-                    Some(u) => u,
-                    None => continue,
-                };
-                if self.docs.get_doc_salsa(&uri).is_some() {
-                    continue;
-                }
-                let text = match tokio::fs::read(&path).await.map(crate::text::decode_source) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-                self.ingest_if_not_open(uri, &text);
-                ingested = true;
-            }
-        }
-        ingested
     }
 }
 

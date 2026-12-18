@@ -1,24 +1,21 @@
-//! PSR-4 class-file migration and docblock/string FQN sync for symbol rename.
+//! Class-file migration and docblock/string FQN sync for symbol rename.
 //!
 //! `textDocument/rename` edits only the symbol's code references (mir's
 //! posting lists, `src/editing/rename.rs`), which leaves two gaps for class
 //! renames:
 //!
-//! 1. the class file itself keeps its old PSR-4 name (`src/Old.php` for
-//!    `App\Old` → `App\New`), so the autoload map breaks until the file is
-//!    moved by hand;
+//! 1. the class file itself keeps its old name, so project convention breaks
+//!    until the file is moved by hand;
 //! 2. docblock type positions (`@param App\Old $x`, `@return Old`) and string
 //!    literals (`'App\Old'`, `"App\Old"`) are not code references and keep
 //!    spelling the old FQN.
 //!
-//! This module closes both. [`class_file_migration`] decides — under a strict
-//! whitelist — where the file moves to, [`fqn_sync_edits`] rewrites docblock
-//! type names (via `file_rename::docblock_reference_edits`, the same channel
-//! the `willRenameFiles` handler uses) and string occurrences, and
-//! [`with_file_rename`] turns a `changes`-only `WorkspaceEdit` into a
-//! `documentChanges` one carrying the `RenameFile` operation last: clients
-//! apply text edits against the old URI and only then move the file, so the
-//! rename must not come first.
+//! This module closes both without reading Composer metadata:
+//! [`class_file_migration`] is path-driven (the indexed class file's own
+//! path + the renamed short name), [`fqn_sync_edits`] rewrites docblock type
+//! names and string occurrences, and [`with_file_rename`] turns a
+//! `changes`-only `WorkspaceEdit` into a `documentChanges` one carrying the
+//! `RenameFile` operation last.
 //!
 //! `use` import lines need no channel here — mir records them under separate
 //! `use:` postings and `indexed_rename` already rewrites them.
@@ -168,94 +165,23 @@ pub(crate) fn renamed_fqn(old_fqn: &str, new_name: &str) -> Option<String> {
     Some(qualify_name(namespace_of(old_fqn), new_name))
 }
 
-// ── PSR-4 file migration ─────────────────────────────────────────────────────
+// ── path-driven file migration ───────────────────────────────────────────────
 
-/// `(namespace prefix ending in `\`, root directory)` pairs from every
-/// workspace root's project `composer.json` — `autoload` + `autoload-dev`
-/// psr-4 sections, longest prefix first. Mirrors `lang::autoload`'s private
-/// project-entry extraction (`read_project_psr4_entries` feeds the resolution
-/// map; here the raw entries drive the file-move path math), including its
-/// vendor exclusion: only the project's own manifest is read, so vendor
-/// packages never become migration roots.
-pub(crate) fn project_psr4_entries(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    for root in roots {
-        let Some(composer_root) = find_composer_root(root) else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(composer_root.join("composer.json")) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-            continue;
-        };
-        for section in ["autoload", "autoload-dev"] {
-            let Some(psr4) = json
-                .get(section)
-                .and_then(|a| a.get("psr-4"))
-                .and_then(|v| v.as_object())
-            else {
-                continue;
-            };
-            for (ns, paths) in psr4 {
-                let prefix = if ns.ends_with('\\') {
-                    ns.clone()
-                } else {
-                    format!("{ns}\\")
-                };
-                match paths {
-                    serde_json::Value::String(s) => {
-                        entries.push((prefix, composer_root.join(s)));
-                    }
-                    serde_json::Value::Array(arr) => {
-                        for item in arr {
-                            if let Some(s) = item.as_str() {
-                                entries.push((prefix.clone(), composer_root.join(s)));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    entries.sort_by_key(|e| std::cmp::Reverse(e.0.len()));
-    entries
-}
-
-/// Nearest ancestor of `start` (at most 8 levels up) holding a
-/// `composer.json` — the same walk `lang::autoload` does to build the PSR-4
-/// map, so a workspace rooted at a `src/` subdir still finds the manifest.
-fn find_composer_root(start: &Path) -> Option<PathBuf> {
-    let mut dir = start.to_path_buf();
-    for _ in 0..8 {
-        if dir.join("composer.json").is_file() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
-    None
-}
-
-/// Where the class file of `old_fqn` moves when its last segment becomes
-/// `new_name`, under the migration whitelist. `None` means the rename must
-/// stay references-only:
+/// Where the class file moves when its short name becomes `new_name`,
+/// derived purely from the file's current path (the index already resolved
+/// which file declares `old_fqn`). `None` means the rename must stay
+/// references-only:
 ///
-/// - `old_fqn` must sit under exactly one project PSR-4 entry. Composer's own
-///   rule picks the longest matching prefix, so nested entries
-///   (`App\` → `src`, `App\Model\` → `lib`) stay deterministic — but two
-///   entries of the same prefix length with different roots make the mapping
-///   ambiguous and are refused.
-/// - neither path may cross a `vendor` directory: a psr-4 entry pointing into
-///   a dependency tree is never auto-moved.
-/// - `new_name` must be a bare identifier renaming only the short name.
+/// - `old_fqn` must be a non-empty class-like name; `new_name` must be a bare
+///   identifier renaming only the short name;
+/// - the file stem must match the old short name (one class per convention
+///   file), otherwise moving the file could silently orphan another class;
+/// - neither path may live under a `vendor` directory.
 ///
 /// Returns `(old class file path, new class file path)`; the caller decides
 /// whether the old file really exists on disk.
 pub(crate) fn class_file_migration(
-    entries: &[(String, PathBuf)],
+    old_path: &Path,
     old_fqn: &str,
     new_name: &str,
 ) -> Option<(PathBuf, PathBuf)> {
@@ -268,67 +194,22 @@ pub(crate) fn class_file_migration(
     {
         return None;
     }
-
-    // Longest matching prefix is composer's own resolution rule; a second
-    // equally long match with a different root makes the mapping ambiguous.
-    let mut match_len = 0usize;
-    let mut root: Option<&Path> = None;
-    let mut ambiguous = false;
-    for (prefix, dir) in entries {
-        if !matches_prefix(old, prefix) {
-            continue;
-        }
-        match match_len.cmp(&prefix.len()) {
-            std::cmp::Ordering::Less => {
-                match_len = prefix.len();
-                root = Some(dir);
-                ambiguous = false;
-            }
-            std::cmp::Ordering::Equal => ambiguous |= root.is_some_and(|r| r != dir.as_path()),
-            std::cmp::Ordering::Greater => {}
-        }
-    }
-    if ambiguous {
+    if is_under_vendor(old_path) {
         return None;
     }
-    let root = root?;
-    let tail = &old[match_len..];
-    if tail.is_empty() {
-        // The entry maps a class-like itself (`"Foo": "src"`), not a
-        // namespace directory — nothing to relocate beneath it.
+    let old_short = fqn_short_name(old);
+    let stem_matches = old_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case(old_short));
+    if !stem_matches {
         return None;
     }
-
-    let segments: Vec<&str> = tail.split('\\').collect();
-    if segments.iter().any(|seg| seg.is_empty()) {
+    let new_path = old_path.with_file_name(format!("{new_name}.php"));
+    if is_under_vendor(&new_path) {
         return None;
     }
-    let mut old_path = root.to_path_buf();
-    let mut new_path = root.to_path_buf();
-    for seg in &segments[..segments.len() - 1] {
-        old_path.push(seg);
-        new_path.push(seg);
-    }
-    old_path.push(format!("{}.php", segments[segments.len() - 1]));
-    new_path.push(format!("{new_name}.php"));
-    if is_under_vendor(&old_path) || is_under_vendor(&new_path) {
-        return None;
-    }
-    Some((old_path, new_path))
-}
-
-/// True when `fqn` lives under the namespace `prefix` (`App\`), ASCII
-/// case-insensitive — the prefix must align on a `\` boundary.
-fn matches_prefix(fqn: &str, prefix: &str) -> bool {
-    let Some(ns) = prefix.strip_suffix('\\') else {
-        return false;
-    };
-    if ns.is_empty() {
-        return false;
-    }
-    fqn.get(..ns.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(ns))
-        && fqn[ns.len()..].starts_with('\\')
+    Some((old_path.to_path_buf(), new_path))
 }
 
 /// A bare PHP identifier: letter/underscore first, letters/digits/underscores
@@ -559,28 +440,28 @@ pub(crate) fn with_file_rename(edit: &mut WorkspaceEdit, old_path: &Path, new_pa
 mod tests {
     use super::*;
 
-    fn entries() -> Vec<(String, PathBuf)> {
-        vec![
-            ("App\\".to_string(), PathBuf::from("/proj/src")),
-            ("App\\Model\\".to_string(), PathBuf::from("/proj/lib")),
-        ]
-    }
-
-    // ── psr-4 new path computation ───────────────────────────────────────
+    // ── path-driven new path computation ─────────────────────────────────
 
     #[test]
-    fn migration_moves_file_under_the_longest_matching_prefix() {
-        let (old, new) =
-            class_file_migration(&entries(), "App\\Model\\Old", "New").expect("migrates");
-        assert_eq!(old, PathBuf::from("/proj/lib/Old.php"));
-        assert_eq!(new, PathBuf::from("/proj/lib/New.php"));
+    fn migration_renames_the_indexed_class_file_in_place() {
+        let (old, new) = class_file_migration(
+            Path::new("/proj/src/Model/Old.php"),
+            "App\\Model\\Old",
+            "New",
+        )
+        .expect("migrates");
+        assert_eq!(old, PathBuf::from("/proj/src/Model/Old.php"));
+        assert_eq!(new, PathBuf::from("/proj/src/Model/New.php"));
     }
 
     #[test]
-    fn migration_keeps_directory_segments_of_the_tail() {
-        let entries = vec![("App\\".to_string(), PathBuf::from("/proj/src"))];
-        let (old, new) =
-            class_file_migration(&entries, "App\\Http\\Controller\\Old", "New").expect("migrates");
+    fn migration_keeps_directory_segments() {
+        let (old, new) = class_file_migration(
+            Path::new("/proj/src/Http/Controller/Old.php"),
+            "App\\Http\\Controller\\Old",
+            "New",
+        )
+        .expect("migrates");
         assert_eq!(old, PathBuf::from("/proj/src/Http/Controller/Old.php"));
         assert_eq!(new, PathBuf::from("/proj/src/Http/Controller/New.php"));
     }
@@ -588,40 +469,55 @@ mod tests {
     // ── whitelist rejections ─────────────────────────────────────────────
 
     #[test]
-    fn no_psr4_entry_stays_references_only() {
-        assert_eq!(class_file_migration(&entries(), "Other\\Old", "New"), None);
+    fn mismatch_between_file_stem_and_class_name_stays_references_only() {
+        assert_eq!(
+            class_file_migration(Path::new("/proj/src/Other.php"), "App\\Old", "New"),
+            None
+        );
     }
 
     #[test]
-    fn equal_prefix_roots_are_ambiguous_and_refused() {
-        let entries = vec![
-            ("App\\".to_string(), PathBuf::from("/proj/src")),
-            ("App\\".to_string(), PathBuf::from("/proj/packages/app")),
-        ];
-        assert_eq!(class_file_migration(&entries, "App\\Old", "New"), None);
-    }
-
-    #[test]
-    fn vendor_roots_are_never_moved() {
-        let entries = vec![("Acme\\".to_string(), PathBuf::from("/proj/vendor/acme/src"))];
-        assert_eq!(class_file_migration(&entries, "Acme\\Old", "New"), None);
+    fn vendor_files_are_never_moved() {
+        assert_eq!(
+            class_file_migration(
+                Path::new("/proj/vendor/acme/src/Old.php"),
+                "Acme\\Old",
+                "New"
+            ),
+            None
+        );
     }
 
     #[test]
     fn namespace_moving_new_name_is_refused() {
-        assert_eq!(class_file_migration(&entries(), "App\\Old", "Sub\\New"), None);
+        assert_eq!(
+            class_file_migration(Path::new("/proj/src/Old.php"), "App\\Old", "Sub\\New"),
+            None
+        );
     }
 
     #[test]
     fn non_identifier_new_names_are_refused() {
-        assert_eq!(class_file_migration(&entries(), "App\\Old", "$New"), None);
-        assert_eq!(class_file_migration(&entries(), "App\\Old", "9New"), None);
-        assert_eq!(class_file_migration(&entries(), "App\\Old", "New-Name"), None);
+        assert_eq!(
+            class_file_migration(Path::new("/proj/src/Old.php"), "App\\Old", "$New"),
+            None
+        );
+        assert_eq!(
+            class_file_migration(Path::new("/proj/src/Old.php"), "App\\Old", "9New"),
+            None
+        );
+        assert_eq!(
+            class_file_migration(Path::new("/proj/src/Old.php"), "App\\Old", "New-Name"),
+            None
+        );
     }
 
     #[test]
     fn case_only_rename_moves_nothing() {
-        assert_eq!(class_file_migration(&entries(), "App\\old", "OLD"), None);
+        assert_eq!(
+            class_file_migration(Path::new("/proj/src/old.php"), "App\\old", "OLD"),
+            None
+        );
     }
 
     // ── docblock / string hit replacement ────────────────────────────────

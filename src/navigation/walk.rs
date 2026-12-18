@@ -888,6 +888,167 @@ impl<'arena, 'src> Visitor<'arena, 'src> for AllClassRefsVisitor {
     }
 }
 
+/// One class-name reference site in the AST: the exact source span of the
+/// written name plus whether it is a top-level `use` import item (whose name
+/// is absolute per PHP import rules).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassRefSite {
+    pub span: Span,
+    pub name: String,
+    pub absolute: bool,
+}
+
+/// Collect every class-name reference site with its source span — extends,
+/// implements, trait uses, `new`, `instanceof`, static access, type hints,
+/// catch types, attributes and top-level `use` import items.
+pub fn class_ref_sites_in_stmts(stmts: &[Stmt<'_, '_>]) -> Vec<ClassRefSite> {
+    let mut v = ClassRefSitesVisitor { out: Vec::new() };
+    for stmt in stmts {
+        let _ = v.visit_stmt(stmt);
+    }
+    v.out.sort_by_key(|s| (s.span.start, s.span.end));
+    v.out
+}
+
+struct ClassRefSitesVisitor {
+    out: Vec<ClassRefSite>,
+}
+
+impl ClassRefSitesVisitor {
+    fn push_name(&mut self, name: &Name<'_, '_>, absolute: bool) {
+        let text = name.to_string_repr().into_owned();
+        if !text.is_empty() {
+            self.out.push(ClassRefSite {
+                span: name.span(),
+                name: text,
+                absolute,
+            });
+        }
+    }
+
+    fn push_expr_name(&mut self, name: &Name<'_, '_>) {
+        self.push_name(name, false);
+    }
+}
+
+impl<'arena, 'src> Visitor<'arena, 'src> for ClassRefSitesVisitor {
+    type Break = ();
+    fn visit_stmt(&mut self, stmt: &Stmt<'arena, 'src>) -> ControlFlow<()> {
+        match &stmt.kind {
+            StmtKind::Use(u) if u.kind == php_ast::UseKind::Normal => {
+                for item in u.uses.iter() {
+                    if matches!(item.kind, None | Some(php_ast::UseKind::Normal)) {
+                        self.push_name(&item.name, true);
+                    }
+                }
+            }
+            StmtKind::Class(c) => {
+                if let Some(ext) = &c.extends {
+                    self.push_name(ext, false);
+                }
+                for iface in c.implements.iter() {
+                    self.push_name(iface, false);
+                }
+            }
+            StmtKind::Interface(i) => {
+                for parent in i.extends.iter() {
+                    self.push_name(parent, false);
+                }
+            }
+            StmtKind::Enum(e) => {
+                for iface in e.implements.iter() {
+                    self.push_name(iface, false);
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, stmt)
+    }
+
+    fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<()> {
+        match &expr.kind {
+            ExprKind::New(n) => {
+                if let ExprKind::Name(id) = &n.class.kind {
+                    self.push_expr_name(id);
+                }
+            }
+            ExprKind::AnonymousClass(c) => {
+                if let Some(ext) = &c.extends {
+                    self.push_name(ext, false);
+                }
+                for iface in c.implements.iter() {
+                    self.push_name(iface, false);
+                }
+            }
+            ExprKind::Binary(b) if b.op == BinaryOp::Instanceof => {
+                if let ExprKind::Name(id) = &b.right.kind {
+                    self.push_expr_name(id);
+                }
+            }
+            ExprKind::StaticMethodCall(s) => {
+                if let ExprKind::Name(id) = &s.class.kind {
+                    self.push_expr_name(id);
+                }
+            }
+            ExprKind::StaticPropertyAccess(s) => {
+                if let ExprKind::Name(id) = &s.class.kind {
+                    self.push_expr_name(id);
+                }
+            }
+            ExprKind::ClassConstAccess(c) => {
+                if let ExprKind::Name(id) = &c.class.kind {
+                    self.push_expr_name(id);
+                }
+            }
+            _ => {}
+        }
+        walk_expr(self, expr)
+    }
+
+    fn visit_attribute(&mut self, attribute: &Attribute<'arena, 'src>) -> ControlFlow<()> {
+        self.push_name(&attribute.name, false);
+        walk_attribute(self, attribute)
+    }
+
+    fn visit_type_hint(&mut self, type_hint: &TypeHint<'arena, 'src>) -> ControlFlow<()> {
+        match &type_hint.kind {
+            TypeHintKind::Named(name) => {
+                self.push_name(name, false);
+                walk_type_hint(self, type_hint)
+            }
+            TypeHintKind::Nullable(_) => walk_type_hint(self, type_hint),
+            TypeHintKind::Union(types) => {
+                for inner in types.iter() {
+                    let _ = self.visit_type_hint(inner);
+                }
+                ControlFlow::Continue(())
+            }
+            TypeHintKind::Intersection(types) => {
+                for inner in types.iter() {
+                    let _ = self.visit_type_hint(inner);
+                }
+                ControlFlow::Continue(())
+            }
+            TypeHintKind::Keyword(_, _) => ControlFlow::Continue(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn visit_catch_clause(&mut self, catch: &CatchClause<'arena, 'src>) -> ControlFlow<()> {
+        for ty in catch.types.iter() {
+            self.push_name(ty, false);
+        }
+        walk_catch_clause(self, catch)
+    }
+
+    fn visit_trait_use(&mut self, trait_use: &TraitUseDecl<'arena, 'src>) -> ControlFlow<()> {
+        for name in trait_use.traits.iter() {
+            self.push_name(name, false);
+        }
+        walk_trait_use(self, trait_use)
+    }
+}
+
 /// Names of the functions called and constants read in `stmts`, as spelled.
 pub fn function_and_const_names_in_stmts(stmts: &[Stmt<'_, '_>]) -> (Vec<String>, Vec<String>) {
     let mut v = FunctionConstRefsVisitor::default();

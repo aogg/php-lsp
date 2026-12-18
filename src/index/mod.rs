@@ -6,6 +6,8 @@ pub mod file_index;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod cache;
 pub(crate) mod class_alias_edges;
+pub(crate) mod project_index;
+pub(crate) mod project_paths;
 pub(crate) mod use_imports;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod workspace_scan;

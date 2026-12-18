@@ -57,12 +57,8 @@ impl Backend {
                 Some(d) => d,
                 None => return Ok(None),
             };
-            // Reused across the fallback branches below when no lazy vendor
-            // ingestion happens in between (the common case) — collapses to
-            // one workspace-index fetch instead of up to three. Reset to
-            // `None` after any `psr4_goto` call that can
-            // lazily ingest a new file, so a later branch never reads a
-            // pre-ingestion snapshot.
+            // Reused across the fallback branches below so the aggregate is
+            // fetched at most once per request.
             let mut wi_cache: Option<Arc<crate::db::workspace_index::WorkspaceIndexData>> = None;
 
             // Laravel string-key calls (`env('KEY')`, `config('a.b')`, ...) —
@@ -278,71 +274,99 @@ impl Backend {
                 return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
             }
             let wi = self.workspace_index_cached(&mut wi_cache).await;
-            if let Some(word) = crate::text::word_at_position(&source, position) {
+            // Unified project-index class-reference resolution: cursor word ->
+            // FQN (via trait-use spans / AST class sites / file imports and
+            // namespace) -> exact declaration in the workspace index. Covers
+            // qualified trait uses and class/interface/trait/enum references
+            // without Composer metadata.
+            {
                 let docs = Arc::clone(&self.docs);
                 let wi_task = Arc::clone(&wi);
                 let uri_task = uri.clone();
-                let found = self
+                let doc_task = Arc::clone(&doc);
+                let class_loc = self
                     .blocking_gated(super::super::debug_gate::GATE_GOTO_DEFINITION, move || {
-                        let loc = docs.find_declaration(&wi_task, &word, Some(&uri_task))?;
-                        let refined = docs
-                            .get_doc_salsa(&loc.uri)
-                            .and_then(|doc| {
-                                find_declaration_range(&doc, &word).map(|range| Location {
-                                    uri: loc.uri.clone(),
-                                    range,
-                                })
-                            })
-                            .unwrap_or(loc);
-                        Some(refined)
+                        let fqn = crate::navigation::project_resolve::resolve_class_reference_at(
+                            &docs, &wi_task, &uri_task, &doc_task, position,
+                        )?;
+                        crate::navigation::project_resolve::class_location_by_fqn(&wi_task, &fqn)
                     })
                     .await
                     .flatten();
-                if let Some(refined) = found {
-                    // A bare-name workspace fallback must not resolve to an
-                    // `@method` tag token: those are handled by the explicit
-                    // tag/call branch above (which already declined this
-                    // position), so landing on one here is an unrelated same-
-                    // named PHPDoc tag (e.g. non-call `Db::name` or dynamic
-                    // `$this->foo::bar()`).
-                    let in_doc = self.docs.get_doc_salsa(&refined.uri).is_some_and(|doc| {
-                        crate::navigation::docblock_method_refs::position_is_in_doc_comment(
-                            &doc,
-                            refined.range.start,
-                        )
-                    });
-                    if !in_doc {
-                        return Ok(Some(GotoDefinitionResponse::Scalar(refined)));
+                if let Some(loc) = class_loc {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
+                }
+            }
+            if let Some(word) = crate::text::word_at_position(&source, position) {
+                if word.contains('\\') {
+                    // Qualified names are resolved by FQN through the project
+                    // index above (classes) or the exact function FQN table;
+                    // never fall back to short-name matching with the full
+                    // qualified spelling.
+                    let fqn = if word.starts_with('\\') {
+                        word.trim_start_matches('\\').to_string()
+                    } else {
+                        crate::navigation::moniker::resolve_fqn(&doc, &word, &doc.file_imports())
+                    };
+                    if let Some(loc) =
+                        crate::navigation::project_resolve::function_location_by_fqn(&wi, &fqn)
+                    {
+                        return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
+                    }
+                } else {
+                    let docs = Arc::clone(&self.docs);
+                    let wi_task = Arc::clone(&wi);
+                    let uri_task = uri.clone();
+                    let found = self
+                        .blocking_gated(super::super::debug_gate::GATE_GOTO_DEFINITION, move || {
+                            let loc = docs.find_declaration(&wi_task, &word, Some(&uri_task))?;
+                            let refined = docs
+                                .get_doc_salsa(&loc.uri)
+                                .and_then(|doc| {
+                                    find_declaration_range(&doc, &word).map(|range| Location {
+                                        uri: loc.uri.clone(),
+                                        range,
+                                    })
+                                })
+                                .unwrap_or(loc);
+                            Some(refined)
+                        })
+                        .await
+                        .flatten();
+                    if let Some(refined) = found {
+                        // A bare-name workspace fallback must not resolve to an
+                        // `@method` tag token: those are handled by the explicit
+                        // tag/call branch above (which already declined this
+                        // position), so landing on one here is an unrelated same-
+                        // named PHPDoc tag (e.g. non-call `Db::name` or dynamic
+                        // `$this->foo::bar()`).
+                        let in_doc = self.docs.get_doc_salsa(&refined.uri).is_some_and(|doc| {
+                            crate::navigation::docblock_method_refs::position_is_in_doc_comment(
+                                &doc,
+                                refined.range.start,
+                            )
+                        });
+                        if !in_doc {
+                            return Ok(Some(GotoDefinitionResponse::Scalar(refined)));
+                        }
                     }
                 }
             }
-
-            if let Some(word) = word_at_position(&source, position)
-                && word.contains('\\')
-            {
-                let imports = crate::navigation::references::collect_class_imports(&doc);
-                let expanded = expand_alias_prefix(&word, &imports);
-                if let Some(loc) = self.psr4_goto(&expanded).await {
-                    return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
-                }
-            }
-
-            // Resolve `use Foo\Bar as Alias` → navigate to Foo\Bar.
-            // Handles cursor on the alias name in `implements Alias` or `extends Alias`
-            // where the alias was introduced by a `use … as Alias` statement in this file.
+            // Resolve `use Foo\Bar as Alias` → navigate to Foo\Bar via the
+            // project index, and bare imported names in positions the AST walker
+            // didn't cover.
             if let Some(word) = word_at_position(&source, position)
                 && !word.contains('\\')
+                && !word.starts_with('$')
             {
                 let imports = crate::navigation::references::collect_class_imports(&doc);
-                if let Some(fqn) = imports.get(&word as &str)
-                    && let Some(loc) = self.psr4_goto(fqn).await
-                {
-                    return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
-                }
-                // Bare PSR-0 names (e.g. `Acme_Client`) aren't in the workspace index
-                // when vendor is excluded; the autoload map resolves them.
-                if let Some(word) = word_at_position(&source, position)
-                    && let Some(loc) = self.psr4_goto(&word).await
+                let resolved = imports.get(word.as_str()).cloned().or_else(|| {
+                    let fqn = crate::navigation::moniker::resolve_fqn(&doc, &word, &imports);
+                    (wi.class_by_fqn(&fqn).is_some()).then_some(fqn)
+                });
+                if let Some(fqn) = resolved
+                    && let Some(loc) =
+                        crate::navigation::project_resolve::class_location_by_fqn(&wi, &fqn)
                 {
                     return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
                 }
@@ -350,7 +374,7 @@ impl Backend {
 
             // `class_alias(original, alias)` edges — the last fallback, below
             // every explicit channel above (mir, same-file match, workspace
-            // index, PSR-4, `use` imports): an alias can never shadow a real
+            // index, `use` imports): an alias can never shadow a real
             // declaration because it is only consulted after all of them
             // missed. The word (bare short name or qualified path) is
             // resolved the way PHP would — cursor file's `use` imports and
@@ -788,6 +812,14 @@ impl Backend {
                             dedup_ref_locations(&mut locations);
                         }
                         locations.extend(self.extra_reference_locations(&symbol, &files).await?);
+                        if let mir_analyzer::Name::Class(fqn) = &symbol {
+                            let wi = self.workspace_index_async().await;
+                            locations.extend(
+                                crate::navigation::project_resolve::trait_use_reference_locations(
+                                    &wi, fqn,
+                                ),
+                            );
+                        }
                         dedup_ref_locations(&mut locations);
                         if include_declaration {
                             locations.retain(|loc| location_starts_on_symbol(&self.docs, loc));
@@ -871,6 +903,12 @@ impl Backend {
                 return Ok((!locations.is_empty()).then_some(locations));
             }
             locations.extend(self.extra_reference_locations(&symbol, &files).await?);
+            if let mir_analyzer::Name::Class(fqn) = &symbol {
+                let wi = self.workspace_index_async().await;
+                locations.extend(
+                    crate::navigation::project_resolve::trait_use_reference_locations(&wi, fqn),
+                );
+            }
             dedup_ref_locations(&mut locations);
             if include_declaration {
                 locations.retain(|loc| location_starts_on_symbol(&self.docs, loc));
@@ -2050,7 +2088,7 @@ impl Backend {
     }
 
     /// Resolve an already-qualified class FQN to its declaration location:
-    /// workspace index (O(1) FQN lookup) → same-file AST match → PSR-4 map.
+    /// workspace index (O(1) FQN lookup) → same-file AST match.
     /// Shared by the dynamic-`new` candidate list and the `class_alias`
     /// fallback.
     async fn class_fqn_goto_location(
@@ -2061,12 +2099,8 @@ impl Backend {
     ) -> Option<Location> {
         let short = fqn_short_name(fqn);
         let ws = self.docs.get_workspace_index_salsa();
-        if let Some((cls_uri, cls)) = self
-            .docs
-            .class_ref_by_fqn(&ws, fqn)
-            .and_then(|class_ref| ws.at(class_ref))
-        {
-            return Some(class_index_location(cls_uri, cls, short));
+        if let Some(loc) = crate::navigation::project_resolve::class_location_by_fqn(&ws, fqn) {
+            return Some(loc);
         }
         if let Some(range) = crate::navigation::definition::find_declaration_range(doc, short) {
             return Some(Location {
@@ -2074,7 +2108,7 @@ impl Backend {
                 range,
             });
         }
-        self.psr4_goto(fqn).await
+        None
     }
 
     pub(crate) async fn handle_linked_editing_range(
@@ -2167,15 +2201,6 @@ fn location_starts_on_symbol(
     })
 }
 
-fn expand_alias_prefix(word: &str, imports: &std::collections::HashMap<String, String>) -> String {
-    if let Some((first, rest)) = word.split_once('\\')
-        && let Some(ns_prefix) = imports.get(first)
-    {
-        return format!("{}\\{}", ns_prefix, rest);
-    }
-    word.to_string()
-}
-
 /// First alias edge in the workspace snapshot whose lowercased aliased FQN
 /// matches one of `candidates`, returning the original class FQN (case as
 /// written in the `class_alias` call). Pure so the unit tests below can pin
@@ -2191,28 +2216,6 @@ fn alias_target_in_workspace(
             .find(|edge| candidates.iter().any(|c| c.as_str() == edge.alias.as_ref()))
             .map(|edge| edge.original.to_string())
     })
-}
-
-/// The class name's range from its index row — `start_line` + `name_char`
-/// are both precomputed by `FileIndex`, so no doc parse is needed.
-fn class_index_location(
-    uri: &Uri,
-    cls: &crate::index::file_index::ClassDef,
-    short: &str,
-) -> Location {
-    Location {
-        uri: uri.clone(),
-        range: Range {
-            start: Position {
-                line: cls.start_line,
-                character: cls.name_char,
-            },
-            end: Position {
-                line: cls.start_line,
-                character: cls.name_char + utf16_code_units(short),
-            },
-        },
-    }
 }
 
 /// Resolve a `parent::__construct()` call site to the FQN of the class named

@@ -322,10 +322,10 @@ async fn vendor_directory_indexed_by_default() {
 
 #[serial_test::serial]
 #[tokio::test]
-async fn vendor_directory_excluded_with_index_vendor_false() {
-    // Opt-out: `indexVendor: false` skips `vendor/` on the eager workspace
-    // scan (useful for very large vendor trees). Vendor files still load on
-    // demand via PSR-4 resolution when go-to-definition jumps into them.
+async fn vendor_directory_indexed_regardless_of_index_vendor_false() {
+    // `indexVendor` is kept for config compatibility only: the full-project
+    // scan always includes vendor-like directories (they are part of the
+    // project root; narrow explicitly with `excludePaths` if needed).
     let tmp = tempfile::tempdir().expect("create TempDir");
     let mut server =
         TestServer::with_root_and_options(tmp.path(), json!({ "indexVendor": false })).await;
@@ -337,7 +337,8 @@ async fn vendor_directory_excluded_with_index_vendor_false() {
     server.wait_for_index_ready().await;
 
     let out = server.snapshot_workspace_symbols("HttpKernel").await;
-    expect![[r#"<no symbols>"#]].assert_eq(&out);
+    expect![[r#"Class       HttpKernel @ vendor/symfony/http-kernel/HttpKernel.php:3 in Symfony\Component\HttpKernel"#]]
+        .assert_eq(&out);
 }
 
 #[serial_test::serial]

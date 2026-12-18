@@ -61,6 +61,10 @@ const NO_META_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const OTHER_SCHEMA_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 const META_FILE: &str = "workspace.json";
+/// Manifest recording the scan-policy signature the workspace cache was built
+/// under. A mismatch clears the cache (including mir's `session/` analysis
+/// cache) so stale results from an older scan scope are never reused.
+const INDEX_MANIFEST_FILE: &str = "index-manifest.json";
 
 impl WorkspaceCache {
     /// Create (or re-open) the cache directory for a workspace rooted at
@@ -128,6 +132,72 @@ impl WorkspaceCache {
             std::fs::create_dir_all(&self.dir)?;
         }
         Ok(())
+    }
+
+    /// Ensure this workspace cache belongs to the given scan policy.
+    ///
+    /// When the stored signature is missing or differs, every cached entry
+    /// except the workspace metadata is dropped (including mir's `session/`
+    /// analysis cache and any persisted index data), the new signature is
+    /// recorded, and `true` is returned so the caller knows a full rebuild is
+    /// required. A matching signature returns `false` and leaves the cache
+    /// untouched (warm start).
+    pub fn ensure_scan_signature(&self, signature: &str) -> bool {
+        let manifest_path = self.dir.join(INDEX_MANIFEST_FILE);
+        let current = std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ScanManifest>(&bytes).ok())
+            .map(|manifest| manifest.scan_signature);
+        if current.as_deref() == Some(signature) {
+            return false;
+        }
+        // Drop everything except the workspace meta file; the manifest is
+        // rewritten below. Keep metadata so the pruner still knows the root.
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == META_FILE || name == INDEX_MANIFEST_FILE {
+                    continue;
+                }
+                let path = entry.path();
+                let result = if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if let Err(err) = result {
+                    tracing::warn!(
+                        "failed to remove stale workspace cache entry {}: {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        write_scan_manifest(&self.dir, signature);
+        true
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScanManifest {
+    scan_signature: String,
+}
+
+fn write_scan_manifest(dir: &Path, signature: &str) {
+    let path = dir.join(INDEX_MANIFEST_FILE);
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let manifest = ScanManifest {
+        scan_signature: signature.to_string(),
+    };
+    let written = std::fs::write(&tmp, serde_json::to_vec(&manifest).unwrap_or_default())
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -333,6 +403,31 @@ fn workspace_hash(root: &Path) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn ensure_scan_signature_clears_cache_only_when_policy_changes() {
+        let dir = TempDir::new().unwrap();
+        let cache = WorkspaceCache::with_dir(dir.path().to_path_buf());
+        std::fs::write(dir.path().join(META_FILE), b"meta").unwrap();
+        std::fs::create_dir_all(dir.path().join("session")).unwrap();
+        std::fs::write(dir.path().join("session/entry.bin"), b"old").unwrap();
+
+        assert!(cache.ensure_scan_signature("policy-a"));
+        assert!(!dir.path().join("session/entry.bin").exists());
+        assert!(dir.path().join(INDEX_MANIFEST_FILE).is_file());
+        assert!(dir.path().join(META_FILE).is_file());
+
+        // Same policy: warm start, keep newly cached entries.
+        std::fs::create_dir_all(dir.path().join("session")).unwrap();
+        std::fs::write(dir.path().join("session/entry.bin"), b"new").unwrap();
+        assert!(!cache.ensure_scan_signature("policy-a"));
+        assert!(dir.path().join("session/entry.bin").exists());
+
+        // Changed policy: clear again.
+        assert!(cache.ensure_scan_signature("policy-b"));
+        assert!(!dir.path().join("session/entry.bin").exists());
+        assert!(dir.path().join(META_FILE).is_file());
+    }
 
     #[test]
     fn clear_drops_all_entries() {

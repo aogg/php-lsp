@@ -4,11 +4,17 @@ classes it used, below its new namespace declaration.
 ===request===
 will_rename_files lib/User.php src/User.php
 ===disk:composer.json===
-{"autoload": {"psr-4": {"App\\": "src/", "": "lib/"}}}
+{"name": "demo/no-mapping"}
 ===disk:lib/Base.php===
 <?php
 
 class Base {}
+===disk:src/Anchor.php===
+<?php
+
+namespace App;
+
+class Anchor {}
 ===file:lib/User.php===
 <?php
 

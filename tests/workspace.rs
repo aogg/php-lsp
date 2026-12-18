@@ -28,6 +28,8 @@ mod feature_incremental;
 mod feature_indexing_perf;
 #[path = "workspace/feature_lsp_gaps_verification.rs"]
 mod feature_lsp_gaps_verification;
+#[path = "workspace/feature_project_index.rs"]
+mod feature_project_index;
 #[path = "workspace/feature_project_structures.rs"]
 mod feature_project_structures;
 #[path = "workspace/feature_pull_diagnostics.rs"]

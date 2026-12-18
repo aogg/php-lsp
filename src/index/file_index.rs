@@ -32,6 +32,37 @@ pub struct FileIndex {
     /// keeps warm-start disk caches written before this field loadable.
     #[serde(default)]
     pub class_alias_aliases: Vec<crate::index::class_alias_edges::ClassAliasEdge>,
+    /// Class imports (`use` / `use ... as`) collected from this file, for
+    /// project-index-driven name resolution. Stored as `(alias, FQN)` pairs
+    /// sorted by alias so warm-start caches stay deterministic.
+    #[serde(default)]
+    pub imports: Vec<ImportDef>,
+    /// Trait composition sites (`class C { use T; }`) with their resolved FQN
+    /// and exact name span, so navigation/hover/references read trait uses
+    /// without mir's `name_at` (which does not emit a symbol for them).
+    #[serde(default)]
+    pub trait_uses: Vec<TraitUseDef>,
+}
+
+/// One class import entry: the local alias (`Foo` or explicit `as Bar`) and
+/// the fully-qualified imported name (no leading `\`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImportDef {
+    pub alias: Box<str>,
+    pub fqn: Box<str>,
+}
+
+/// One trait-use name occurrence inside a class/trait/enum body.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TraitUseDef {
+    /// Fully-qualified trait name resolved by mir (no leading `\`).
+    pub trait_fqn: Box<str>,
+    /// Trait name as written in source (may include a leading `\`).
+    pub name: Box<str>,
+    pub start_line: u32,
+    pub start_char: u32,
+    pub end_line: u32,
+    pub end_char: u32,
 }
 
 /// One flattened `document_symbols` entry, as `workspace/symbol` reports it.
@@ -50,6 +81,25 @@ impl FileIndex {
     /// namespace and imports don't count, only functions/classes/constants.
     pub fn declares_nothing(&self) -> bool {
         self.functions.is_empty() && self.classes.is_empty() && self.constants.is_empty()
+    }
+
+    /// Class import FQN for `alias`, ASCII-case-insensitively.
+    pub fn import_fqn(&self, alias: &str) -> Option<&str> {
+        self.imports
+            .iter()
+            .find(|i| i.alias.eq_ignore_ascii_case(alias))
+            .map(|i| i.fqn.as_ref())
+    }
+
+    /// The trait-use reference covering `(line, character)` (0-based LSP
+    /// position; inclusive on both ends so cursor-at-end still hits).
+    pub fn trait_use_at(&self, line: u32, character: u32) -> Option<&TraitUseDef> {
+        self.trait_uses.iter().find(|t| {
+            let after_start =
+                line > t.start_line || (line == t.start_line && character >= t.start_char);
+            let before_end = line < t.end_line || (line == t.end_line && character <= t.end_char);
+            after_start && before_end
+        })
     }
 
     /// Whether `any_declaration_in_doc` could match here, answered without parsing the file.
@@ -217,12 +267,16 @@ impl SameDeclarations for FileIndex {
             constants,
             symbols: _,
             class_alias_aliases,
+            imports,
+            trait_uses,
         } = self;
         *namespace == other.namespace
             && functions.same_declarations(&other.functions)
             && same_declarations_unordered(&classes, &other.classes, |c| c.fqn.to_string())
             && *constants == other.constants
             && alias_edges_unchanged(class_alias_aliases, &other.class_alias_aliases)
+            && imports_unchanged(imports, &other.imports)
+            && trait_uses_unchanged(trait_uses, &other.trait_uses)
     }
 }
 
@@ -237,6 +291,64 @@ fn alias_edges_unchanged(
         && a.iter()
             .zip(b)
             .all(|(x, y)| x.alias == y.alias && x.original == y.original)
+}
+
+/// Imports equality ignores ordering: an edit that only reorders `use` lines
+/// does not change what the file imports.
+fn imports_unchanged(a: &[ImportDef], b: &[ImportDef]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut left: Vec<(String, String)> = a
+        .iter()
+        .map(|i| {
+            (
+                i.alias.to_ascii_lowercase(),
+                i.fqn.trim_start_matches('\\').to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    let mut right: Vec<(String, String)> = b
+        .iter()
+        .map(|i| {
+            (
+                i.alias.to_ascii_lowercase(),
+                i.fqn.trim_start_matches('\\').to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    left.sort();
+    right.sort();
+    left == right
+}
+
+/// Trait-use equality ignores source positions: a line shift is not a
+/// declaration-level change, but retargeting/adding/removing a trait use is.
+fn trait_uses_unchanged(a: &[TraitUseDef], b: &[TraitUseDef]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut left: Vec<(String, String)> = a
+        .iter()
+        .map(|t| {
+            (
+                t.name.trim_start_matches('\\').to_ascii_lowercase(),
+                t.trait_fqn.trim_start_matches('\\').to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    let mut right: Vec<(String, String)> = b
+        .iter()
+        .map(|t| {
+            (
+                t.name.trim_start_matches('\\').to_ascii_lowercase(),
+                t.trait_fqn.trim_start_matches('\\').to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    left.sort();
+    right.sort();
+    left == right
 }
 
 /// Order-insensitive slice equality: declarations pair up by `key`, since a
@@ -375,25 +487,59 @@ impl SameDeclarations for DocMethodEntry {
 
 impl FileIndex {
     /// Builds the index from mir's per-file definitions; `source` locates declared names.
+    /// Imports are parsed from `source`; callers that already have a parsed
+    /// document should use [`Self::from_definitions_with_imports`].
     pub fn from_definitions(slice: &StubSlice, source: &str) -> Self {
+        let doc = crate::document::ast::ParsedDoc::parse(source.to_string());
+        let imports = crate::navigation::references::collect_class_imports(&doc);
+        Self::from_definitions_with_imports(slice, source, &imports)
+    }
+
+    /// Like [`Self::from_definitions`] but reuses the caller's class-import map
+    /// (from the salsa-memoized `ParsedDoc`), avoiding a second parse.
+    pub fn from_definitions_with_imports(
+        slice: &StubSlice,
+        source: &str,
+        class_imports: &std::collections::HashMap<String, String>,
+    ) -> Self {
         let text = SourceText::new(source);
         let mut decls: Vec<Decl> = Vec::new();
+        let mut trait_uses: Vec<TraitUseDef> = Vec::new();
         for f in &slice.functions {
             decls.push(function_decl(&text, f));
         }
         for c in &slice.classes {
-            decls.push(class_decl(&text, c));
+            decls.push(class_decl(&text, c, &mut trait_uses));
         }
         for i in &slice.interfaces {
             decls.push(interface_decl(&text, i));
         }
         for t in &slice.traits {
-            decls.push(trait_decl(&text, t));
+            decls.push(trait_decl(&text, t, &mut trait_uses));
         }
         for e in &slice.enums {
-            decls.push(enum_decl(&text, e));
+            decls.push(enum_decl(&text, e, &mut trait_uses));
         }
         decls.sort_by_key(|d| d.key);
+        trait_uses.sort_by_key(|t| (t.start_line, t.start_char));
+
+        let mut imports: Vec<ImportDef> = class_imports
+            .iter()
+            .filter(|(alias, fqn)| !alias.is_empty() && !fqn.is_empty())
+            .map(|(alias, fqn)| ImportDef {
+                alias: alias.as_str().into(),
+                fqn: fqn.trim_start_matches('\\').into(),
+            })
+            .collect();
+        imports.sort_by(|a, b| {
+            a.alias
+                .to_ascii_lowercase()
+                .cmp(&b.alias.to_ascii_lowercase())
+                .then_with(|| a.fqn.cmp(&b.fqn))
+        });
+        imports.dedup_by(|a, b| {
+            a.alias.eq_ignore_ascii_case(&b.alias) && a.fqn.eq_ignore_ascii_case(&b.fqn)
+        });
 
         let mut index = FileIndex {
             namespace: slice
@@ -420,6 +566,8 @@ impl FileIndex {
             } else {
                 Vec::new()
             },
+            imports,
+            trait_uses,
             ..FileIndex::default()
         };
         let mut namespace_rows: Vec<(Box<str>, u32)> = Vec::new();
@@ -717,6 +865,28 @@ fn trait_method_aliases(c: &mir::ClassDef) -> Vec<TraitMethodAlias> {
     aliases.into_iter().map(|(_, a)| a).collect()
 }
 
+fn push_trait_uses(
+    text: &SourceText<'_>,
+    locations: &[(Arc<str>, Location)],
+    out: &mut Vec<TraitUseDef>,
+) {
+    for (fqn, loc) in locations {
+        let start = text.offset(loc.line, loc.col_start);
+        let end = text.offset(loc.line_end, loc.col_end).max(start);
+        let (start_line, start_char) = text.position(start);
+        let (end_line, end_char) = text.position(end);
+        let raw = text.src.get(start as usize..end as usize).unwrap_or("");
+        out.push(TraitUseDef {
+            trait_fqn: fqn.trim_start_matches('\\').into(),
+            name: raw.into(),
+            start_line,
+            start_char,
+            end_line,
+            end_char,
+        });
+    }
+}
+
 struct ClassShell<'a> {
     fqcn: &'a str,
     short_name: &'a str,
@@ -777,7 +947,8 @@ fn empty_class(start_line: u32, name_char: u32) -> ClassDef {
     }
 }
 
-fn class_decl(text: &SourceText<'_>, c: &mir::ClassDef) -> Decl {
+fn class_decl(text: &SourceText<'_>, c: &mir::ClassDef, trait_uses: &mut Vec<TraitUseDef>) -> Decl {
+    push_trait_uses(text, &c.trait_use_locations, trait_uses);
     let mut rows = Vec::new();
     let methods = methods(text, c.own_methods.values(), false, &mut rows);
     let properties = properties(text, c.own_properties.values(), Some(&mut rows));
@@ -827,7 +998,8 @@ fn interface_decl(text: &SourceText<'_>, i: &mir::InterfaceDef) -> Decl {
     })
 }
 
-fn trait_decl(text: &SourceText<'_>, t: &mir::TraitDef) -> Decl {
+fn trait_decl(text: &SourceText<'_>, t: &mir::TraitDef, trait_uses: &mut Vec<TraitUseDef>) -> Decl {
+    push_trait_uses(text, &t.trait_use_locations, trait_uses);
     let mut rows = Vec::new();
     let methods = methods(text, t.own_methods.values(), false, &mut rows);
     let properties = properties(text, t.own_properties.values(), None);
@@ -851,7 +1023,8 @@ fn trait_decl(text: &SourceText<'_>, t: &mir::TraitDef) -> Decl {
     })
 }
 
-fn enum_decl(text: &SourceText<'_>, e: &mir::EnumDef) -> Decl {
+fn enum_decl(text: &SourceText<'_>, e: &mir::EnumDef, trait_uses: &mut Vec<TraitUseDef>) -> Decl {
+    push_trait_uses(text, &e.trait_use_locations, trait_uses);
     let mut rows = Vec::new();
     let mut cases: Vec<&mir::EnumCaseDef> = e.cases.values().collect();
     cases.sort_by_key(|c| sort_key(c.location.as_ref()));

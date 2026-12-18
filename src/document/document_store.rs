@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 
 use dashmap::{DashMap, DashSet};
 use mir_analyzer::ReferenceIncludes;
@@ -14,7 +14,6 @@ use crate::db::mir_queries::{LspWorkspace, LspWsFile};
 use crate::document::ast::ParsedDoc;
 use crate::document::cache_registry::{AnalysisCacheEntry, CacheRegistry};
 use crate::index::file_index::{FileIndex, SameDeclarations};
-use crate::lang::autoload::Psr4Map;
 use crate::text::Utf16Columns;
 
 /// A write invalidated a read and every bounded retry; the client should re-request.
@@ -163,11 +162,11 @@ pub struct DocumentStore {
     /// set aggregated by `workspace_index`. Created lazily on first sync (the db
     /// is owned by the lazily-built `AnalysisSession`).
     lsp_workspace: Mutex<Option<LspWorkspace>>,
-    /// Shared PSR-4 namespace-to-path map. Shared with `Backend` via `Arc`
-    /// so updates from `initialized` (when composer.json is loaded) are
-    /// visible here without any additional wiring. `ArcSwap` makes reads
-    /// lock-free — a poisoned guard can no longer crash a request handler.
-    psr4: Arc<ArcSwap<Psr4Map>>,
+    /// Project-wide FQN → file URI index built from every mirrored workspace
+    /// file. Shared with mir's `AnalysisSession` as its `ClassResolver` so
+    /// lazy class loading and diagnostics are driven by the full project
+    /// index rather than Composer/PSR-4 conventions.
+    project_classes: Arc<crate::index::project_index::ProjectClassIndex>,
     /// `(target PHP version, cached AnalysisSession built for that version)`.
     /// One lock for both — `workspace_php_version()` used to read a separate
     /// `Mutex<PhpVersion>`, so fetching the version and then building/fetching
@@ -190,11 +189,6 @@ pub struct DocumentStore {
     user_stub_dirs: OnceLock<Vec<std::path::PathBuf>>,
     /// `diagnostics.taint`. Written under the session lock, which also guards every session build.
     taint_analysis: AtomicBool,
-    /// URIs of autoload.files entries from composer.json. These define global
-    /// helper functions (e.g. tap, class_uses_recursive in Laravel) that are
-    /// not discoverable by namespace walk. Pre-ingested into the AnalysisSession
-    /// before each file analysis so mir doesn't emit false UndefinedFunction.
-    autoload_uris: std::sync::RwLock<Vec<Uri>>,
     /// Set once the workspace scan's reference-index phase finishes, i.e.
     /// mir's own subtype graph is complete for the workspace. Visibility-derived
     /// scope narrowing that relies on the full subtype set (protected methods)
@@ -319,12 +313,11 @@ impl DocumentStore {
             analysis_inflight: DashMap::new(),
             analysis_compute_count: AtomicU64::new(0),
             lsp_workspace: Mutex::new(None),
-            psr4: Arc::new(ArcSwap::from_pointee(Psr4Map::empty())),
+            project_classes: Arc::new(crate::index::project_index::ProjectClassIndex::default()),
             analysis_session: Mutex::new((mir_analyzer::PhpVersion::LATEST, None)),
             session_cache_dir: OnceLock::new(),
             user_stub_dirs: OnceLock::new(),
             taint_analysis: AtomicBool::new(false),
-            autoload_uris: std::sync::RwLock::new(Vec::new()),
             index_ready: AtomicBool::new(false),
             write_revision: AtomicU64::new(0),
             reanalyze_cancel: Mutex::new(mir_analyzer::IndexCancel::new()),
@@ -744,16 +737,6 @@ impl DocumentStore {
         dropped
     }
 
-    /// Register URIs discovered from composer.json `autoload.files` entries.
-    /// These PHP files define global helper functions (e.g. `tap()` in Laravel)
-    /// that are not class-resolvable via PSR-4. Clears `analysis_cache` so the
-    /// next per-file analysis pre-ingests them into the AnalysisSession before
-    /// running mir's FileAnalyzer.
-    pub fn set_autoload_uris(&self, uris: Vec<Uri>) {
-        *self.autoload_uris.write().unwrap() = uris;
-        self.caches.evict_analysis_all();
-    }
-
     /// Build a fresh `AnalysisSession` for `php_version`. The session owns
     /// the shared salsa db and AnalysisCache; lazy-loads vendor files via the
     /// shared PSR-4 map. Built-in stubs are *not* pre-loaded: mir's
@@ -767,9 +750,9 @@ impl DocumentStore {
         &self,
         php_version: mir_analyzer::PhpVersion,
     ) -> mir_analyzer::AnalysisSession {
-        // Hand it the shared PSR-4 map so it can lazy-resolve `UndefinedClass`
-        // candidates without us having to mirror every vendor file upfront.
-        let resolver: Arc<dyn mir_analyzer::ClassResolver> = self.psr4.load_full();
+        // Resolve classes against the project index built from every mirrored
+        // PHP file — no Composer/PSR-4 metadata is read.
+        let resolver: Arc<dyn mir_analyzer::ClassResolver> = self.project_classes.clone();
         // References/implementations are answered from mir's delta-maintained
         // inverted indexes (posting lists + subtype edges), which the session
         // keeps in step with every edit path.
@@ -989,14 +972,6 @@ impl DocumentStore {
         )
     }
 
-    /// Return the `Arc<ArcSwap<Psr4Map>>` so callers can share it.
-    /// `Backend` clones this arc at construction time so writes
-    /// (e.g. loading composer.json on `initialized`) are immediately visible
-    /// to PSR-4 resolution during analysis without extra plumbing.
-    pub fn psr4_arc(&self) -> Arc<ArcSwap<Psr4Map>> {
-        Arc::clone(&self.psr4)
-    }
-
     /// Durability for a file's salsa input: vendor files never change within a
     /// session, so salsa can skip re-validating their queries on user edits.
     fn input_durability(uri: &Uri) -> salsa::Durability {
@@ -1115,6 +1090,7 @@ impl DocumentStore {
     pub fn mirror_text_arc(&self, uri: &Uri, text_arc: Arc<str>) {
         let dur = Self::input_durability(uri);
         let path: Arc<str> = Arc::from(uri.as_str());
+        let class_fqns = crate::index::project_index::declared_class_fqns(&text_arc);
         // Compressed before the session lock: parallel scans would otherwise serialize on it.
         let text = match self.caches.text_cache.get(uri) {
             Some(cached) if cached.matches(&text_arc) => cached.clone(),
@@ -1157,6 +1133,10 @@ impl DocumentStore {
                 self.write_revision.fetch_add(1, Ordering::Release);
             }
         });
+        // Keep mir's class resolver in step with the newly mirrored text. This
+        // runs outside the session lock; the lexical scan above is intentionally
+        // cheap so the workspace scan's hot path stays linear.
+        self.project_classes.update_file(uri.as_str(), class_fqns);
     }
 
     /// Return the `LspWsFile` handle for a URL, if active (not deleted).
@@ -1171,7 +1151,10 @@ impl DocumentStore {
     /// Computes `file_index` for `uris` in parallel, so the serial workspace
     /// aggregate built afterwards only reads memos.
     pub fn prewarm_file_indexes(&self, uris: &[Uri]) {
-        let files: Vec<LspWsFile> = uris.iter().filter_map(|u| self.lsp_ws_file(u)).collect();
+        let files: Vec<(Uri, LspWsFile)> = uris
+            .iter()
+            .filter_map(|u| self.lsp_ws_file(u).map(|wf| (u.clone(), wf)))
+            .collect();
         if files.is_empty() {
             return;
         }
@@ -1179,11 +1162,27 @@ impl DocumentStore {
         let (_lease, db) =
             self.with_session(|session| (self.lease_snapshot(), session.snapshot_db()));
         // A concurrent write cancels the pass; the indexes then compute lazily.
+        let mut classes_by_file: Vec<(Uri, Vec<String>)> = Vec::new();
         let _ = salsa::Cancelled::catch(std::panic::AssertUnwindSafe(|| {
-            files.par_iter().for_each_with(db.clone(), |db, wf| {
-                let _ = crate::db::mir_queries::file_index(db, *wf);
-            });
+            classes_by_file = files
+                .par_iter()
+                .map_with(db.clone(), |db, (uri, wf)| {
+                    let idx = crate::db::mir_queries::file_index(db, *wf).0.clone();
+                    let fqns = idx
+                        .classes
+                        .iter()
+                        .map(|c| c.fqn.trim_start_matches('\\').to_string())
+                        .collect();
+                    (uri.clone(), fqns)
+                })
+                .collect();
         }));
+        // Refresh the mir ClassResolver map with the authoritative mir-derived
+        // declarations (the lexical scan done at mirror time is only a fast
+        // first approximation).
+        for (uri, fqns) in classes_by_file {
+            self.project_classes.update_file(uri.as_str(), fqns);
+        }
     }
 
     /// Evict the semantic-tokens cache for `uri`. Called by Backend when a
@@ -1236,6 +1235,7 @@ impl DocumentStore {
 
     pub fn remove(&self, uri: &Uri) {
         self.caches.evict(uri);
+        self.project_classes.remove_file(uri.as_str());
         // Mark the URI as deleted but keep the `lsp_ws_files` entry so the
         // salsa `LspWsFile`/`SourceFile` handles remain alive. Re-opening the
         // file reuses the same handle instead of calling `LspWsFile::new()`
@@ -1486,6 +1486,7 @@ impl DocumentStore {
     /// Call with the session lock held, so no reader pairs an old handle with the new db.
     fn drop_session_scoped_state(&self) {
         self.lsp_ws_files.clear();
+        self.project_classes.clear();
         // Tombstones only mark kept-alive `lsp_ws_files` handles; stale ones would hide a re-created file.
         self.deleted_uris.clear();
         *self
@@ -2835,19 +2836,6 @@ impl DocumentStore {
             prog
         };
 
-        // autoload.files helpers (e.g. Laravel's tap()) must be ingested so mir sees their functions.
-        let autoload_texts: Vec<(Arc<str>, Arc<str>)> = {
-            let autoload_uris = self.autoload_uris.read().unwrap().clone();
-            autoload_uris
-                .iter()
-                .filter_map(|auri| {
-                    self.caches
-                        .text_cache
-                        .get(auri)
-                        .map(|t| (Arc::from(auri.as_str()), t.text()))
-                })
-                .collect()
-        };
         // Bare same-namespace / use-imported class refs aren't resolved by mir's priority_index_for_ast; preload them.
         let class_fqns = crate::navigation::references::collect_referenced_class_fqns(&doc);
 
@@ -2866,9 +2854,6 @@ impl DocumentStore {
                     return;
                 }
                 session.ingest_file(file.clone(), source.clone());
-                for (afile, atext) in &autoload_texts {
-                    session.ingest_file(afile.clone(), atext.clone());
-                }
                 for fqcn in &class_fqns {
                     let _ = session.load_class(fqcn);
                 }
@@ -3076,19 +3061,7 @@ impl DocumentStore {
         wi: &crate::db::workspace_index::WorkspaceIndexData,
         fqn: &str,
     ) -> Option<crate::db::workspace_index::ClassRef> {
-        let trimmed = fqn.trim_start_matches('\\');
-        let name = mir_analyzer::Name::Class(Arc::from(trimmed));
-        let loc = self.definition_location(&name)?;
-        let &file_idx = wi.path_to_file_idx.get(loc.file.as_ref())?;
-        let (_, idx) = wi.files.get(file_idx as usize)?;
-        let class_idx = idx
-            .classes
-            .iter()
-            .position(|c| c.fqn.trim_start_matches('\\').eq_ignore_ascii_case(trimmed))?;
-        Some(crate::db::workspace_index::ClassRef {
-            file: file_idx,
-            class: class_idx as u32,
-        })
+        wi.class_by_fqn(fqn)
     }
 
     /// Resolve a *known* FQN to its declaring class. This is the default
@@ -3111,19 +3084,7 @@ impl DocumentStore {
         wi: &crate::db::workspace_index::WorkspaceIndexData,
         fqn: &str,
     ) -> Option<crate::db::workspace_index::FunctionRef> {
-        let trimmed = fqn.trim_start_matches('\\');
-        let name = mir_analyzer::Name::function(trimmed.to_string());
-        let loc = self.definition_location(&name)?;
-        let &file_idx = wi.path_to_file_idx.get(loc.file.as_ref())?;
-        let (_, idx) = wi.files.get(file_idx as usize)?;
-        let function_idx = idx
-            .functions
-            .iter()
-            .position(|function| function.fqn.trim_start_matches('\\') == trimmed)?;
-        Some(crate::db::workspace_index::FunctionRef {
-            file: file_idx,
-            function: function_idx as u32,
-        })
+        wi.function_by_fqn(fqn)
     }
 
     /// O(candidates) replacement for the old `decls_by_name`-backed linear
@@ -4433,38 +4394,30 @@ mod tests {
         }
     }
 
-    /// PSR-4 lazy-loading: `get_semantic_issues_salsa` must not emit
-    /// `UndefinedClass` for a class that is PSR-4-resolvable on disk, even
-    /// when the dependency file is not yet in `source_files`.
+    /// Project-index lazy-loading: `get_semantic_issues_salsa` must not emit
+    /// `UndefinedClass` for a class declared in another mirrored project file
+    /// (no composer.json / PSR-4 map involved).
     #[test]
-    fn psr4_lazy_load_suppresses_undefined_class() {
+    fn project_index_lazy_load_suppresses_undefined_class() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // Write Entity.php to disk (not mirrored into the store).
-        std::fs::create_dir_all(tmp.path().join("src/Model")).unwrap();
+        let entity_path = tmp.path().join("src/Model/Entity.php");
+        std::fs::create_dir_all(entity_path.parent().unwrap()).unwrap();
         std::fs::write(
-            tmp.path().join("src/Model/Entity.php"),
+            &entity_path,
             "<?php\nnamespace App\\Model;\nclass Entity {}\n",
-        )
-        .unwrap();
-
-        // Write composer.json so Psr4Map::load can build the map.
-        std::fs::write(
-            tmp.path().join("composer.json"),
-            r#"{"autoload":{"psr-4":{"App\\":"src/"}}}"#,
         )
         .unwrap();
 
         let store = DocumentStore::new();
 
-        // Inject a PSR-4 map pointing at the tmp dir.
-        store
-            .psr4
-            .store(Arc::new(crate::lang::autoload::Psr4Map::load(tmp.path())));
-
-        // Mirror the consuming file (Entity not yet in source_files).
-        // Uses Entity as a parameter type hint — the analyzer resolves these
-        // through use statements, so this exercises the full PSR-4 lazy-load path.
+        // The workspace scan mirrors every project file's text; classes are
+        // discovered from the declarations themselves.
+        let entity_url = Uri::from_file_path(&entity_path).unwrap();
+        store.mirror_text(
+            &entity_url,
+            "<?php\nnamespace App\\Model;\nclass Entity {}\n",
+        );
         let handler_url = Uri::from_file_path(tmp.path().join("src/Service/Handler.php")).unwrap();
         store.mirror_text(
             &handler_url,
@@ -4478,33 +4431,24 @@ mod tests {
             .collect();
         assert!(
             undef.is_empty(),
-            "PSR-4 lazy-loading must prevent UndefinedClass for App\\Model\\Entity; got: {undef:?}"
+            "project-index lazy-loading must prevent UndefinedClass for App\\Model\\Entity; got: {undef:?}"
         );
     }
 
-    /// Issue #243 repro: a PSR-0-autoloaded vendor class (PEAR-style, e.g.
-    /// `Legacy_Service`) must lazy-load the same way PSR-4 classes do.
+    /// A global class declared in a vendor-like directory (no PSR-0/PSR-4
+    /// mapping) resolves through the project index like any other file.
     #[test]
-    fn psr0_lazy_load_suppresses_undefined_class_243_repro() {
+    fn project_index_resolves_global_class_from_vendor_like_dir() {
         let tmp = tempfile::tempdir().unwrap();
 
-        std::fs::create_dir_all(tmp.path().join("vendor/legacy/src/Legacy")).unwrap();
-        std::fs::write(
-            tmp.path().join("vendor/legacy/src/Legacy/Service.php"),
-            "<?php\n\nclass Legacy_Service\n{\n    public function name(): string\n    {\n        return 'legacy';\n    }\n}\n",
-        )
-        .unwrap();
-
-        std::fs::write(
-            tmp.path().join("composer.json"),
-            r#"{"autoload":{"psr-0":{"Legacy_":"vendor/legacy/src/"}}}"#,
-        )
-        .unwrap();
+        let service_path = tmp.path().join("vendor/legacy/src/Legacy/Service.php");
+        std::fs::create_dir_all(service_path.parent().unwrap()).unwrap();
+        let service_src = "<?php\n\nclass Legacy_Service\n{\n    public function name(): string\n    {\n        return 'legacy';\n    }\n}\n";
+        std::fs::write(&service_path, service_src).unwrap();
 
         let store = DocumentStore::new();
-        store
-            .psr4
-            .store(Arc::new(crate::lang::autoload::Psr4Map::load(tmp.path())));
+        let service_url = Uri::from_file_path(&service_path).unwrap();
+        store.mirror_text(&service_url, service_src);
 
         let repro_url = Uri::from_file_path(tmp.path().join("repro.php")).unwrap();
         store.mirror_text(
@@ -4519,7 +4463,7 @@ mod tests {
             .collect();
         assert!(
             undef.is_empty(),
-            "PSR-0 lazy-loading must prevent UndefinedClass for Legacy_Service; got: {undef:?}"
+            "project-index loading must prevent UndefinedClass for Legacy_Service; got: {undef:?}"
         );
     }
 
@@ -5460,21 +5404,16 @@ mod tests {
     /// mir keys a vendor class it loads on demand by the same URI the scan
     /// later mirrors the file under, so the two share one mir file.
     #[test]
-    fn class_ref_by_fqn_resolves_on_demand_loaded_vendor_class() {
+    fn class_ref_by_fqn_resolves_vendor_class_from_project_index() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join("vendor/acme/src")).unwrap();
+        let base_path = tmp.path().join("vendor/acme/src/Base.php");
+        std::fs::create_dir_all(base_path.parent().unwrap()).unwrap();
         let base_src = "<?php\nnamespace Acme;\nclass Base { public function hello(): void {} }\n";
-        std::fs::write(tmp.path().join("vendor/acme/src/Base.php"), base_src).unwrap();
-        std::fs::write(
-            tmp.path().join("composer.json"),
-            r#"{"autoload":{"psr-4":{"Acme\\":"vendor/acme/src/"}}}"#,
-        )
-        .unwrap();
+        std::fs::write(&base_path, base_src).unwrap();
 
         let store = DocumentStore::new();
-        store
-            .psr4
-            .store(Arc::new(crate::lang::autoload::Psr4Map::load(tmp.path())));
+        let base = Uri::from_file_path(&base_path).unwrap();
+        store.mirror_text(&base, base_src);
 
         let app = Uri::from_file_path(tmp.path().join("src/App.php")).unwrap();
         store.mirror_text(
@@ -5483,7 +5422,6 @@ mod tests {
         );
         let _ = store.get_semantic_issues_salsa(&app);
 
-        let base = Uri::from_file_path(tmp.path().join("vendor/acme/src/Base.php")).unwrap();
         let base_class = mir_analyzer::Name::Class(Arc::from("Acme\\Base"));
         let loaded = store
             .definition_location(&base_class)
@@ -5502,7 +5440,7 @@ mod tests {
         let wi = store.get_workspace_index_salsa();
         let class_ref = store
             .class_ref_by_fqn(&wi, "Acme\\Base")
-            .expect("on-demand loaded vendor class must resolve");
+            .expect("mirrored vendor class must resolve");
         assert_eq!(wi.files[class_ref.file as usize].0, base);
     }
 }

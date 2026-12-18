@@ -369,34 +369,13 @@ pub struct LspConfig {
     /// Defaults to [`MAX_INDEXED_FILES`]. Set lower via `initializationOptions`
     /// to reduce memory on projects with very large vendor trees.
     pub max_indexed_files: usize,
-    /// Whether to eagerly index `vendor/` during the workspace scan.
-    ///
-    /// Default `true`: `vendor/` is walked and declaration-extracted
-    /// (name/namespace/signature, no type inference) alongside the rest of
-    /// the workspace, so bare-name completion, workspace symbols, and
-    /// find-implementations/type-hierarchy see vendor classes without extra
-    /// configuration (issues #240, #246). This scan is I/O-bound, not
-    /// CPU-bound, and cheap relative to the fear it usually gets: on real
-    /// fixtures the walk+read+parse+extract for ~5k files runs in ~200ms, and
-    /// unchanged files replay from the on-disk content-hash cache
-    /// (`index/cache.rs`) on subsequent starts. What eager vendor indexing
-    /// does NOT do is pull vendor into the background `warm_analysis_sweep`
-    /// (full type analysis for find-references/rename) — that sweep skips
-    /// vendor files unconditionally (see `document_store::is_vendor_uri`)
-    /// since sweeping the whole vendor tree buys nothing lasting (the
-    /// analysis-result cache is capped, see `ANALYSIS_CACHE_CAP`) and would
-    /// multiply background CPU cost by vendor's file count. A vendor file
-    /// still gets fully analyzed on demand — when a request touches it
-    /// directly, or when it's referenced by a currently-open file (which the
-    /// sweep prioritizes regardless of this flag).
-    ///
-    /// Set `false` to skip `vendor/` entirely on scan (old default): vendor
-    /// files then load only on demand via PSR-4 resolution (composer
-    /// autoload + per-file parse). Useful for very large vendor trees where
-    /// even the cheap declaration scan isn't worth paying for.
+    /// Deprecated compatibility flag: the full-project scan always indexes
+    /// every configured PHP file under the workspace root, including
+    /// `vendor/`-named directories. Kept so existing configuration files keep
+    /// parsing; use `excludePaths` to narrow the scan explicitly.
     pub index_vendor: bool,
-    /// Emit extra diagnostic log messages on startup: cache hit/miss ratio,
-    /// workspace root paths, and PSR-4 namespace count.
+    /// Emit extra diagnostic log messages on startup: workspace root paths
+    /// and full-project indexing timings.
     /// Enable via `initializationOptions.debug = true`.
     pub debug: bool,
     /// Debounce delay in milliseconds between the last `textDocument/didChange`

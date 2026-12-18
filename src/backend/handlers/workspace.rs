@@ -11,15 +11,18 @@ use crate::editing::file_rename::{
     class_case_variants, delete_use_in_source, docblock_reference_edits, moved_file_edits,
     namespace_of, qualified_reference_edit, same_namespace_import_edit, use_edits_in_source,
 };
-use crate::index::workspace_scan::{scan_workspace, send_refresh_requests};
-use crate::lang::autoload::Psr4Map;
+use crate::index::project_paths::PathNamespaceMap;
+use crate::index::workspace_scan::{
+    ScanOutcome, scan_policy_signature, scan_workspace, send_refresh_requests,
+};
 use crate::lang::config::LspConfig;
 use crate::text::fqn_short_name;
 
 use super::super::helpers::{has_indexed_extension, indexed_file_op, indexed_file_or_folder_op};
 use super::super::{Backend, IndexReadyNotification};
 
-/// Non-PHP files whose changes reload the PSR-4 map or the Laravel index.
+/// Non-PHP files whose changes may reload optional framework metadata (the
+/// Laravel index). Core project indexing never depends on Composer metadata.
 const PROJECT_METADATA_GLOBS: &[&str] = &[
     "**/composer.json",
     "**/vendor/composer/installed.json",
@@ -132,28 +135,15 @@ impl Backend {
             let merged = LspConfig::merge_project_configs(file_obj, opts);
             let mut cfg = LspConfig::from_value(&merged);
 
-            let roots_for_psr4 = (*roots).clone();
-            let psr4_extensions = cfg.php_file_extensions();
             let roots_for_ver = (*roots).clone();
             let explicit_version = cfg.php_version.clone();
-            let (psr4_result, ver_result) = tokio::join!(
-                tokio::task::spawn_blocking(move || {
-                    let mut merged = Psr4Map::empty();
-                    for root in &roots_for_psr4 {
-                        merged.extend(Psr4Map::load_with_extensions(root, psr4_extensions.clone()));
-                    }
-                    merged
-                }),
-                tokio::task::spawn_blocking(move || {
-                    crate::lang::autoload::resolve_php_version_from_roots(
-                        &roots_for_ver,
-                        explicit_version.as_deref(),
-                    )
-                }),
-            );
-            if let Ok(psr4) = psr4_result {
-                self.psr4.store(Arc::new(psr4));
-            }
+            let ver_result = tokio::task::spawn_blocking(move || {
+                crate::lang::autoload::resolve_php_version_from_roots(
+                    &roots_for_ver,
+                    explicit_version.as_deref(),
+                )
+            })
+            .await;
             let (ver, source) = ver_result
                 .unwrap_or_else(|_| (crate::lang::autoload::PHP_8_5.to_string(), "default"));
             self.client
@@ -380,8 +370,8 @@ impl Backend {
         self.client.register_capability(registrations).await.ok();
 
         if !roots.is_empty() {
-            // `initialize` already loaded the PSR-4 map. The Laravel index
-            // walks and parses project files, so it loads beside the scan.
+            // Optional framework metadata (Laravel) loads beside the scan and
+            // never gates core project-index construction.
             let laravel_load = {
                 let roots = roots.clone();
                 let laravel = Arc::clone(&self.laravel);
@@ -412,12 +402,8 @@ impl Backend {
                 stub_dirs,
             ) = {
                 let cfg = self.config.load();
-                let mut exclude = cfg.exclude_paths.clone();
-                if !cfg.index_vendor && !exclude.iter().any(|p| p == "vendor" || p == "vendor/") {
-                    exclude.push("vendor/".to_string());
-                }
                 (
-                    exclude,
+                    cfg.exclude_paths.clone(),
                     cfg.include_paths.clone(),
                     cfg.max_indexed_files,
                     cfg.debug,
@@ -439,6 +425,26 @@ impl Backend {
             } else {
                 crate::index::cache::WorkspaceCache::new(&roots[0])
             };
+
+            // The scan policy is part of the cache identity: a changed root
+            // set, extension list, exclude/include pattern or file cap clears
+            // the workspace cache (including mir's session analysis cache) so
+            // stale data from an older indexing scope can never leak through.
+            if let Some(ref c) = first_root_cache {
+                let signature = scan_policy_signature(
+                    &roots,
+                    &extensions,
+                    &exclude_paths,
+                    &include_paths,
+                    max_indexed_files,
+                );
+                if c.ensure_scan_signature(&signature) {
+                    tracing::info!(
+                        root = %roots[0].display(),
+                        "workspace scan policy changed; cleared cached index for rebuild"
+                    );
+                }
+            }
 
             // Same "before any session build" constraint as the cache dir
             // above — resolve relative entries against the first workspace
@@ -491,7 +497,6 @@ impl Backend {
             let docs = Arc::clone(&self.docs);
             let open_files = self.open_files.clone();
             let client = self.client.clone();
-            let psr4 = self.psr4.clone();
             let config = Arc::clone(&self.config);
             tokio::spawn(async move {
                 client
@@ -537,9 +542,12 @@ impl Backend {
                 });
 
                 let scan_start = std::time::Instant::now();
-                let mut total = 0usize;
+                let mut outcome = ScanOutcome {
+                    max_files: max_indexed_files,
+                    ..ScanOutcome::default()
+                };
                 for root in &roots {
-                    total += scan_workspace(
+                    let part = scan_workspace(
                         root.clone(),
                         Arc::clone(&docs),
                         open_files.clone(),
@@ -551,28 +559,50 @@ impl Backend {
                         Some(progress_tx.clone()),
                     )
                     .await;
+                    outcome.add(part);
                 }
+                let total = outcome.indexed;
                 // Drop the sender to close the channel; the receiver task exits once
                 // it has processed all remaining messages.
                 drop(progress_tx);
                 let elapsed = scan_start.elapsed();
                 let elapsed_s = elapsed.as_secs_f64();
 
+                let end_message = if outcome.truncated {
+                    format!(
+                        "Indexed {total} files (truncated at maxIndexedFiles={max_indexed_files}; discovered {} files)",
+                        outcome.discovered
+                    )
+                } else {
+                    format!("Indexed {total} files")
+                };
                 client
                     .send_notification::<ProgressNotification>(ProgressParams {
                         token,
                         value: ProgressParamsValue::WorkDone(WorkDoneProgress::End(
                             WorkDoneProgressEnd {
-                                message: Some(format!("Indexed {total} files")),
+                                message: Some(end_message.clone()),
                             },
                         )),
                     })
                     .await;
 
+                if outcome.truncated {
+                    client
+                        .log_message(
+                            MessageType::WARNING,
+                            format!(
+                                "php-lsp: workspace indexing was truncated at maxIndexedFiles={max_indexed_files} ({} files discovered before cap); raise maxIndexedFiles or add excludePaths to keep more relevant files",
+                                outcome.discovered
+                            ),
+                        )
+                        .await;
+                }
+
                 client
                     .log_message(
                         MessageType::INFO,
-                        format!("php-lsp: indexed {total} files in {elapsed_s:.1} s"),
+                        format!("php-lsp: {end_message} in {elapsed_s:.1} s"),
                     )
                     .await;
 
@@ -582,13 +612,10 @@ impl Backend {
                         .map(|r| r.display().to_string())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let ns_count = psr4.load().project_namespace_count();
                     client
                         .log_message(
                             MessageType::INFO,
-                            format!(
-                                "php-lsp: debug: {ns_count} PSR-4 namespaces | roots: {root_list}"
-                            ),
+                            format!("php-lsp: debug: full-project index | roots: {root_list}"),
                         )
                         .await;
                 }
@@ -760,7 +787,11 @@ impl Backend {
         &self,
         params: RenameFilesParams,
     ) -> Result<Option<WorkspaceEdit>> {
-        let psr4 = self.psr4.load();
+        // Rootless single-file sessions have no project index; keep the
+        // historical behavior of leaving file operations untouched.
+        if self.root_paths.load().is_empty() {
+            return Ok(None);
+        }
         let mut merged_changes: std::collections::HashMap<Uri, Vec<TextEdit>> =
             std::collections::HashMap::new();
 
@@ -783,17 +814,43 @@ impl Backend {
                 renames.extend(children);
             }
         }
-        let moves: Vec<(Uri, String, String)> = renames
-            .iter()
-            .filter_map(|(old, new)| {
-                let old_uri = old.parse::<Uri>().ok()?;
-                let old_path = old_uri.to_file_path()?.into_owned();
-                let new_path = new.parse::<Uri>().ok()?.to_file_path()?.into_owned();
-                let old_fqn = psr4.file_to_fqn(&old_path)?;
-                let new_fqn = psr4.file_to_fqn(&new_path)?;
-                Some((old_uri, old_fqn, new_fqn))
-            })
-            .collect();
+        let wi = self.workspace_index_async().await;
+        let path_map = PathNamespaceMap::from_workspace_index(&wi);
+        let docs_for_moves = Arc::clone(&self.docs);
+        let wi_for_moves = Arc::clone(&wi);
+        let moves: Vec<(Uri, String, String)> = tokio::task::spawn_blocking(move || {
+            renames
+                .iter()
+                .filter_map(|(old, new)| {
+                    let old_uri = old.parse::<Uri>().ok()?;
+                    let old_path = old_uri.to_file_path()?.into_owned();
+                    let new_path = new.parse::<Uri>().ok()?.to_file_path()?.into_owned();
+                    let old_fqn = crate::index::project_paths::file_fqn_for_uri(
+                        &wi_for_moves,
+                        old_uri.as_str(),
+                    )
+                    .or_else(|| {
+                        let old_ns = docs_for_moves
+                            .get_doc_salsa(&old_uri)
+                            .map(|doc| {
+                                crate::lang::file_header::namespace_at(&doc.program().stmts, 0)
+                                    .name()
+                            })
+                            .or_else(|| path_map.namespace_for_path(&old_path))?;
+                        let stem = old_path.file_stem()?.to_str()?;
+                        Some(if old_ns.is_empty() {
+                            stem.to_string()
+                        } else {
+                            format!("{old_ns}\\{stem}")
+                        })
+                    })?;
+                    let new_fqn = path_map.fqn_for_new_path(&new_path)?;
+                    Some((old_uri, old_fqn, new_fqn))
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
         let moved_fqns: std::sync::Arc<std::collections::HashMap<String, String>> =
             std::sync::Arc::new(
                 moves
@@ -1031,6 +1088,82 @@ impl Backend {
         for file_rename in &params.files {
             let old_is_indexed = has_indexed_extension(&file_rename.old_uri, &indexed_extensions);
             let new_is_indexed = has_indexed_extension(&file_rename.new_uri, &indexed_extensions);
+
+            // Folder renames arrive as a URI without a PHP extension. Move
+            // every indexed child under the old prefix to the new prefix so the
+            // index does not keep the stale paths (and new files are picked up
+            // from disk). If no child was indexed yet, scan the new folder.
+            let old_prefix = format!("{}/", file_rename.old_uri.trim_end_matches('/'));
+            let new_prefix = format!("{}/", file_rename.new_uri.trim_end_matches('/'));
+            let children: Vec<String> = self
+                .docs
+                .workspace_file_paths()
+                .iter()
+                .filter(|f| f.starts_with(&old_prefix))
+                .map(|f| f.to_string())
+                .collect();
+            let mut handled_folder = false;
+            if !children.is_empty() {
+                handled_folder = true;
+                any_indexed = true;
+                if let Ok(old_folder_uri) = file_rename.old_uri.parse::<Uri>() {
+                    self.open_files.note_published(
+                        &old_folder_uri,
+                        crate::backend::diagnostics_content_hash(&[]),
+                    );
+                    self.client
+                        .publish_diagnostics(old_folder_uri, vec![], None)
+                        .await;
+                }
+                for old_child in children {
+                    if let Ok(old_uri) = old_child.parse::<Uri>() {
+                        self.docs.remove(&old_uri);
+                        self.open_files.note_published(
+                            &old_uri,
+                            crate::backend::diagnostics_content_hash(&[]),
+                        );
+                        self.client.publish_diagnostics(old_uri, vec![], None).await;
+                    }
+                    let rest = old_child.strip_prefix(&old_prefix).unwrap_or("");
+                    let new_child = format!("{new_prefix}{rest}");
+                    if let Ok(new_uri) = new_child.parse::<Uri>()
+                        && let Some(path) = new_uri.to_file_path()
+                        && let Ok(text) =
+                            tokio::fs::read(&path).await.map(crate::text::decode_source)
+                    {
+                        self.ingest_if_not_open(new_uri, &text);
+                    }
+                }
+            } else if !old_is_indexed
+                && !new_is_indexed
+                && let Ok(new_uri) = file_rename.new_uri.parse::<Uri>()
+                && let Some(path) = new_uri.to_file_path()
+                && path.is_dir()
+            {
+                // Rename of a folder whose files were never indexed (e.g. an
+                // excluded prefix renamed into scope): scan the destination.
+                handled_folder = true;
+                let cfg = self.config.load();
+                let extensions = cfg.php_file_extensions();
+                let roots = self.root_paths.load_full();
+                let outcome = scan_workspace(
+                    path.into_owned(),
+                    Arc::clone(&self.docs),
+                    self.open_files.clone(),
+                    &roots,
+                    &cfg.exclude_paths,
+                    &cfg.include_paths,
+                    &extensions,
+                    cfg.max_indexed_files,
+                    None,
+                )
+                .await;
+                any_indexed |= outcome.indexed > 0;
+            }
+
+            if handled_folder {
+                continue;
+            }
             any_indexed |= old_is_indexed || new_is_indexed;
 
             if old_is_indexed && let Ok(old_uri) = file_rename.old_uri.parse::<Uri>() {
@@ -1062,7 +1195,8 @@ impl Backend {
         &self,
         params: CreateFilesParams,
     ) -> Result<Option<WorkspaceEdit>> {
-        let psr4 = self.psr4.load();
+        let wi = self.workspace_index_async().await;
+        let path_map = PathNamespaceMap::from_workspace_index(&wi);
         let mut changes: std::collections::HashMap<Uri, Vec<TextEdit>> =
             std::collections::HashMap::new();
 
@@ -1075,12 +1209,12 @@ impl Backend {
             }
 
             let stub = if let Some(path) = uri.to_file_path()
-                && let Some(fqn) = psr4.file_to_fqn(&path)
+                && let Some(ns) = path_map.namespace_for_path(&path)
             {
-                let (ns, class_name) = match fqn.rfind('\\') {
-                    Some(pos) => (&fqn[..pos], &fqn[pos + 1..]),
-                    None => ("", fqn.as_str()),
-                };
+                let class_name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("NewClass");
                 if ns.is_empty() {
                     format!("<?php\n\ndeclare(strict_types=1);\n\nclass {class_name}\n{{\n}}\n")
                 } else {
@@ -1122,10 +1256,29 @@ impl Backend {
 
     pub(crate) async fn handle_did_create_files(&self, params: CreateFilesParams) {
         for file in &params.files {
-            if let Ok(uri) = file.uri.parse::<Uri>()
-                && let Some(path) = uri.to_file_path()
-                && let Ok(text) = tokio::fs::read(&path).await.map(crate::text::decode_source)
-            {
+            let Ok(uri) = file.uri.parse::<Uri>() else {
+                continue;
+            };
+            let Some(path) = uri.to_file_path() else {
+                continue;
+            };
+            if path.is_dir() {
+                let cfg = self.config.load();
+                let extensions = cfg.php_file_extensions();
+                let roots = self.root_paths.load_full();
+                scan_workspace(
+                    path.into_owned(),
+                    Arc::clone(&self.docs),
+                    self.open_files.clone(),
+                    &roots,
+                    &cfg.exclude_paths,
+                    &cfg.include_paths,
+                    &extensions,
+                    cfg.max_indexed_files,
+                    None,
+                )
+                .await;
+            } else if let Ok(text) = tokio::fs::read(&path).await.map(crate::text::decode_source) {
                 self.ingest_if_not_open(uri, &text);
             }
         }
@@ -1136,20 +1289,24 @@ impl Backend {
         &self,
         params: DeleteFilesParams,
     ) -> Result<Option<WorkspaceEdit>> {
-        let psr4 = self.psr4.load();
+        let wi = self.workspace_index_async().await;
         let mut merged_changes: std::collections::HashMap<Uri, Vec<TextEdit>> =
             std::collections::HashMap::new();
 
         for file in &params.files {
-            let path = file
-                .uri
-                .parse::<Uri>()
-                .ok()
-                .and_then(|u| u.to_file_path().map(|c| c.into_owned()));
-            let Some(path) = path else { continue };
-            let Some(fqn) = psr4.file_to_fqn(&path) else {
+            let Ok(uri) = file.uri.parse::<Uri>() else {
                 continue;
             };
+            let mut fqns = crate::index::project_paths::class_fqns_in_uri(&wi, uri.as_str());
+            if fqns.is_empty()
+                && let Some((_, cls)) =
+                    crate::index::project_paths::primary_class_in_uri(&wi, uri.as_str())
+            {
+                fqns.push(cls.fqn.trim_start_matches('\\').to_string());
+            }
+            if fqns.is_empty() {
+                continue;
+            }
 
             // Only importers of the FQN can carry a deletable `use` line;
             // the workspace index records per-file imports — no text scan.
@@ -1158,13 +1315,15 @@ impl Backend {
             let edits_by_uri = tokio::task::spawn_blocking(move || {
                 gate.pass(super::super::debug_gate::GATE_WILL_DELETE_FILES);
                 let mut out = Vec::new();
-                for uri in docs.files_importing(&fqn) {
-                    let Some(doc) = docs.get_doc_salsa(&uri) else {
-                        continue;
-                    };
-                    let edits = delete_use_in_source(&doc, &fqn);
-                    if !edits.is_empty() {
-                        out.push((uri, edits));
+                for fqn in &fqns {
+                    for uri in docs.files_importing(fqn) {
+                        let Some(doc) = docs.get_doc_salsa(&uri) else {
+                            continue;
+                        };
+                        let edits = delete_use_in_source(&doc, fqn);
+                        if !edits.is_empty() {
+                            out.push((uri, edits));
+                        }
                     }
                 }
                 out
@@ -1189,6 +1348,22 @@ impl Backend {
     pub(crate) async fn handle_did_delete_files(&self, params: DeleteFilesParams) {
         for file in &params.files {
             if let Ok(uri) = file.uri.parse::<Uri>() {
+                // Deleting a folder: remove every indexed child under its URI
+                // prefix as well as the URI itself.
+                let prefix = format!("{}/", uri.as_str().trim_end_matches('/'));
+                let children: Vec<Uri> = self
+                    .docs
+                    .workspace_file_paths()
+                    .iter()
+                    .filter(|f| f.starts_with(&prefix))
+                    .filter_map(|f| f.parse::<Uri>().ok())
+                    .collect();
+                for child in children {
+                    self.docs.remove(&child);
+                    self.open_files
+                        .note_published(&child, crate::backend::diagnostics_content_hash(&[]));
+                    self.client.publish_diagnostics(child, vec![], None).await;
+                }
                 self.docs.remove(&uri);
                 self.open_files
                     .note_published(&uri, crate::backend::diagnostics_content_hash(&[]));

@@ -72,14 +72,12 @@ async fn add_workspace_folder_indexes_php_classes() {
     expect![[r#"Class       ExtraWidget @ ExtraWidget.php:1"#]].assert_eq(&out);
 }
 
-/// A runtime-added folder must honor an explicit `indexVendor: false` the
-/// same way the initial-roots scan does. Regression test: `did_change_workspace_folders`
-/// used to build its exclude list from the raw config, missing the
-/// `vendor/` push that `handle_initialized` applies, so a folder added after
-/// startup scanned (and mirrored) its entire vendor tree regardless of the
-/// configured value.
+/// `indexVendor` no longer narrows the scan: vendor-like directories are
+/// part of the project root and are indexed regardless of the compatibility
+/// option. Pins that a runtime-added folder follows the same full-project
+/// policy as the initial roots.
 #[tokio::test]
-async fn add_workspace_folder_honors_index_vendor_false() {
+async fn add_workspace_folder_indexes_vendor_like_dirs_with_index_vendor_false() {
     let mut server = TestServer::with_fixture_and_options(
         "psr4-mini",
         serde_json::json!({ "indexVendor": false }),
@@ -109,10 +107,15 @@ async fn add_workspace_folder_honors_index_vendor_false() {
         .wait_until_symbol_present("MarkerClass", Duration::from_secs(5))
         .await;
 
-    // The scan has completed (MarkerClass is indexed); vendor/ must have
-    // been excluded from it by default.
+    // The scan has completed (MarkerClass is indexed); vendor/ is part of
+    // the project and must be indexed too, even with `indexVendor: false`.
     let out = server.snapshot_workspace_symbols("VendoredThing").await;
-    expect!["<no symbols>"].assert_eq(&out);
+    assert!(
+        out.contains("VendoredThing @ file:///")
+            || out.contains("Class       VendoredThing @ ")
+                && out.contains("vendor/acme/lib/VendoredThing.php"),
+        "expected vendored class indexed under full-project policy, got: {out:?}"
+    );
 }
 
 /// A folder added at runtime must get the same warm-start disk-cache replay
@@ -121,21 +124,22 @@ async fn add_workspace_folder_honors_index_vendor_false() {
 /// `warm_start_indexes` — so its first references query paid an on-demand
 /// analyze-and-commit instead of answering from replayed postings.
 ///
-/// Proof strategy: warm a shared cache dir for `added_root` in a first
-/// server launch, then in a second launch (rooted elsewhere, background
-/// warm sweep disabled) add `added_root` at runtime and confirm a
-/// references query on it takes only 1 additional mir reference-index lock
-/// (a pure posting read) rather than 2 (a read plus the on-demand
-/// analyze-and-commit write) — measured directly against this same
-/// scenario with the fix reverted, which takes 2.
+/// Proof strategy: warm a shared cache dir for a subdirectory during a first
+/// server launch on `outer` (same root/signature both launches), move the
+/// subdirectory away before the second launch so the initial scan does not
+/// register it, then restore it and add it as a workspace folder at runtime —
+/// references must answer from the replayed posting read (1 extra lock), not
+/// an on-demand analyze+commit (2 locks).
 #[tokio::test]
 async fn add_workspace_folder_replays_warm_start_postings() {
     let widget = "<?php\nclass Widget {\n    public function spin(): void {}\n}\n";
     let caller = "<?php\n$w = new Widget();\n$w->spin();\n";
 
-    let added_root = tempfile::tempdir().expect("added-root tempdir");
-    std::fs::write(added_root.path().join("widget.php"), widget).expect("write widget.php");
-    std::fs::write(added_root.path().join("caller.php"), caller).expect("write caller.php");
+    let outer = tempfile::tempdir().expect("outer tempdir");
+    let added_root = outer.path().join("lib");
+    std::fs::create_dir_all(&added_root).expect("create lib dir");
+    std::fs::write(added_root.join("widget.php"), widget).expect("write widget.php");
+    std::fs::write(added_root.join("caller.php"), caller).expect("write caller.php");
     let cache_dir = tempfile::tempdir().expect("cache tempdir");
 
     let opts = |warm_analysis: bool| {
@@ -147,10 +151,9 @@ async fn add_workspace_folder_replays_warm_start_postings() {
         })
     };
 
-    // First launch: `added_root` is the initial (only) root, so its warm
-    // sweep commits reference postings to the shared cache dir on disk.
+    // First launch: `outer` is the root and indexes/warms the `lib/` files.
     {
-        let mut s = TestServer::with_root_and_options(added_root.path(), opts(true)).await;
+        let mut s = TestServer::with_root_and_options(outer.path(), opts(true)).await;
         s.wait_for_index_ready().await;
         assert!(
             s.wait_for_warm_sweeps(1).await,
@@ -158,28 +161,27 @@ async fn add_workspace_folder_replays_warm_start_postings() {
         );
     }
 
-    // Second launch: a *different*, initially-empty root, warm sweep
-    // disabled — `added_root` is added at runtime below.
-    let empty_root = tempfile::tempdir().expect("empty-root tempdir");
-    let mut s = TestServer::with_root_and_options(empty_root.path(), opts(false)).await;
+    // Hide `lib/` so the second launch starts with an empty workspace root.
+    let stash = tempfile::tempdir().expect("stash tempdir");
+    let stashed = stash.path().join("lib");
+    std::fs::rename(&added_root, &stashed).expect("stash lib dir");
+
+    // Second launch: same root `outer` (same cache signature), warm sweep
+    // disabled; `lib/` is restored and added at runtime below.
+    let mut s = TestServer::with_root_and_options(outer.path(), opts(false)).await;
     s.wait_for_index_ready().await;
 
-    let folder_uri = Uri::from_file_path(added_root.path())
+    std::fs::rename(&stashed, &added_root).expect("restore lib dir");
+    let folder_uri = Uri::from_file_path(&added_root)
         .expect("valid file URI")
         .to_string();
     s.add_workspace_folder(&folder_uri).await;
-    // `empty_root`'s own initial scan had no files, so its startup
-    // `warm_start_indexes` call was a no-op that never bumped the counter —
-    // one completed replay here can only be `added_root`'s. The replay runs
-    // after the folder's scan (which mirrors its files) and before the
-    // refresh-request notifications, in the same spawned task, so this one
-    // wait proves both the mirroring and the replay are done.
     assert!(
         s.wait_for_warm_start_replays(1).await,
         "added folder's warm-start replay did not complete"
     );
 
-    let widget_abs = added_root.path().join("widget.php");
+    let widget_abs = added_root.join("widget.php");
     let widget_path = widget_abs.to_str().expect("valid utf8 path");
     s.open(widget_path, widget).await;
 
@@ -521,11 +523,11 @@ async fn changed_event_does_not_overwrite_open_editor_file() {
     .assert_eq(&out);
 }
 
-/// A PSR-4 mapping added to `composer.json` after startup is used for
-/// definition once the change is reported. `lib/` is excluded from the scan,
-/// so only the autoload map can find `Acme\Foo`.
+/// Composer metadata is not part of the core project index: changing
+/// `composer.json` does not pull an excluded `lib/` back into navigation.
+/// Files in scope are resolved by their declarations alone.
 #[tokio::test]
-async fn composer_json_change_reloads_psr4_map() {
+async fn composer_json_change_does_not_expand_project_index() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("composer.json"), "{}").unwrap();
     std::fs::create_dir(tmp.path().join("lib")).unwrap();
@@ -554,22 +556,16 @@ async fn composer_json_change_reloads_psr4_map() {
     let uri = server.uri("composer.json");
     server.did_change_watched_files(vec![(uri, CHANGED)]).await;
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let out = loop {
-        let resp = server.definition("app.php", 1, 11).await;
-        let out = render_locations(&resp, &server.uri(""));
-        if out != "<none>" || std::time::Instant::now() > deadline {
-            break out;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    expect!["lib/Foo.php:3:6-3:9"].assert_eq(&out);
+    // Still excluded by explicit `excludePaths`: composer metadata never
+    // overrides the scan policy.
+    let out = render_locations(&server.definition("app.php", 1, 11).await, &server.uri(""));
+    expect!["<none>"].assert_eq(&out);
 }
 
-/// A dependency's `composer.json` doesn't feed the PSR-4 map, so its change
-/// leaves the map alone; the project's own file still reloads it.
+/// A dependency's `composer.json` change (or the project's own) never alters
+/// the project index; an excluded directory stays out of navigation.
 #[tokio::test]
-async fn vendor_package_composer_json_change_keeps_psr4_map() {
+async fn vendor_package_composer_json_change_keeps_project_index() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("composer.json"), "{}").unwrap();
     std::fs::create_dir(tmp.path().join("lib")).unwrap();
@@ -589,7 +585,7 @@ async fn vendor_package_composer_json_change_keeps_psr4_map() {
     server.wait_for_index_ready().await;
     server.open("app.php", app).await;
 
-    // On disk but unreported: only a reload of the map can pick it up.
+    // On disk but unreported: a composer change must not pull it into the index.
     server.write_file(
         "composer.json",
         r#"{"autoload": {"psr-4": {"Acme\\": "lib/"}}}"#,
@@ -599,25 +595,13 @@ async fn vendor_package_composer_json_change_keeps_psr4_map() {
     server
         .did_change_watched_files(vec![(vendor_uri, CHANGED)])
         .await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    while std::time::Instant::now() < deadline {
-        let resp = server.definition("app.php", 1, 11).await;
-        expect!["<none>"].assert_eq(&render_locations(&resp, &server.uri("")));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let out = render_locations(&server.definition("app.php", 1, 11).await, &server.uri(""));
+    expect!["<none>"].assert_eq(&out);
 
     let uri = server.uri("composer.json");
     server.did_change_watched_files(vec![(uri, CHANGED)]).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let out = loop {
-        let resp = server.definition("app.php", 1, 11).await;
-        let out = render_locations(&resp, &server.uri(""));
-        if out != "<none>" || std::time::Instant::now() > deadline {
-            break out;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    expect!["lib/Foo.php:3:6-3:9"].assert_eq(&out);
+    let out = render_locations(&server.definition("app.php", 1, 11).await, &server.uri(""));
+    expect!["<none>"].assert_eq(&out);
 }
 
 #[tokio::test]

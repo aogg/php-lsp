@@ -5311,13 +5311,12 @@ async fn completion_unfiltered_list_skips_other_files_past_cap() {
     assert!(labels.contains(&"cfn599"), "got: {labels:?}");
 }
 
-/// Setting `indexVendor: false` opts back out of eager vendor indexing (for
-/// very large vendor trees where even the cheap declaration scan isn't worth
-/// it), so a vendor-defined class goes back to being invisible to the
-/// workspace index, and by extension to bare-name completion. Pins this
-/// known boundary so it doesn't silently change.
+/// `indexVendor: false` is a compatibility no-op under the full-project
+/// index: a vendor-defined class is still part of the workspace index and
+/// remains visible to bare-name completion. Explicit `excludePaths` is the
+/// supported way to narrow the scan.
 #[tokio::test]
-async fn completion_bare_class_name_vendor_dir_excluded_with_index_vendor_false() {
+async fn completion_bare_class_name_vendor_dir_indexed_with_index_vendor_false() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join("vendor/acme/http-client/src")).unwrap();
     std::fs::write(
@@ -5343,8 +5342,8 @@ async fn completion_bare_class_name_vendor_dir_excluded_with_index_vendor_false(
         _ => vec![],
     };
     assert!(
-        !items.iter().any(|i| i["label"].as_str() == Some("Http")),
-        "vendor/-defined class must not appear with indexVendor: false"
+        items.iter().any(|i| i["label"].as_str() == Some("Http")),
+        "vendor/-defined class must still appear with indexVendor: false"
     );
 }
 

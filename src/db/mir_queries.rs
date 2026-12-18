@@ -51,11 +51,15 @@ pub fn symbol_map(db: &dyn MirDatabase, file: SourceFile) -> SymbolMapArc {
 /// disk-cached) definitions so no file is parsed twice.
 #[salsa::tracked]
 pub fn file_index(db: &dyn MirDatabase, wf: LspWsFile) -> IndexArc {
-    let source = *wf.source(db);
-    let defs = mir_analyzer::db::collect_file_definitions(db, source);
-    IndexArc(Arc::new(FileIndex::from_definitions(
+    let source_file = *wf.source(db);
+    let defs = mir_analyzer::db::collect_file_definitions(db, source_file);
+    let text = source_file.text(db);
+    let doc = parsed_doc(db, source_file);
+    let imports = crate::navigation::references::collect_class_imports(doc.get());
+    IndexArc(Arc::new(FileIndex::from_definitions_with_imports(
         &defs.slice,
-        &source.text(db),
+        &text,
+        &imports,
     )))
 }
 

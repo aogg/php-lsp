@@ -5,6 +5,7 @@ pub mod docblock_method_refs;
 pub mod dynamic_new;
 pub mod mir_definition;
 pub mod moniker;
+pub mod project_resolve;
 #[cfg(not(target_family = "wasm"))]
 pub mod reference_extras;
 pub mod references;

@@ -251,7 +251,6 @@ fn with_static_type_hierarchy(response: JsonRpcResponse) -> JsonRpcResponse {
 use crate::document::ast::ParsedDoc;
 use crate::document::document_store::DocumentStore;
 use crate::document::open_files::OpenFiles;
-use crate::lang::autoload::Psr4Map;
 use crate::lang::config::LspConfig;
 use crate::laravel::LaravelIndex;
 
@@ -266,7 +265,6 @@ pub struct Backend {
     /// do not appear here; they live only in `DocumentStore`'s salsa layer.
     open_files: OpenFiles,
     root_paths: Arc<ArcSwap<Vec<PathBuf>>>,
-    psr4: Arc<ArcSwap<Psr4Map>>,
     laravel: Arc<ArcSwap<LaravelIndex>>,
     config: Arc<ArcSwap<LspConfig>>,
     /// Capabilities the client declared in `initialize`. Consulted in
@@ -288,13 +286,11 @@ impl Backend {
         // file's StubSlice and returns a fresh `Arc<Codebase>` (or the memoized
         // one when inputs are unchanged).
         let docs = Arc::new(DocumentStore::new());
-        let psr4 = docs.psr4_arc();
         Backend {
             client,
             docs,
             open_files: OpenFiles::new(),
             root_paths: Arc::new(ArcSwap::from_pointee(Vec::new())),
-            psr4,
             laravel: Arc::new(ArcSwap::from_pointee(LaravelIndex::default())),
             config: Arc::new(ArcSwap::from_pointee(LspConfig::default())),
             client_capabilities: Arc::new(ArcSwap::from_pointee(ClientCapabilities::default())),

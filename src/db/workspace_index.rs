@@ -71,6 +71,22 @@ pub struct WorkspaceIndexData {
     /// prefix search can binary-search a range instead of scanning every
     /// class name (and re-lowercasing it) on every keystroke.
     pub classes_by_lowercase_name: Vec<(Box<str>, ClassRef)>,
+    /// Exact-FQN lookup table, keyed by the ASCII-lowercased FQN with any
+    /// leading `\\` stripped. This is the primary project-index lookup used
+    /// by navigation, hover, diagnostics and the mir `ClassResolver`: no
+    /// Composer/PSR-4 map is consulted. Built once per revision.
+    pub classes_by_fqn: HashMap<Box<str>, ClassRef>,
+    /// Exact-FQN lookup for top-level functions (same key normalization).
+    pub functions_by_fqn: HashMap<Box<str>, FunctionRef>,
+    /// Name lookup for top-level constants. PHP constants are case-sensitive,
+    /// so these keys preserve the declared spelling.
+    pub constants_by_name: HashMap<Box<str>, (u32, u32)>,
+}
+
+/// Lowercased FQN key without a leading `\\`, matching PHP's
+/// case-insensitive class/function name semantics.
+pub(crate) fn fqn_lookup_key(fqn: &str) -> String {
+    fqn.trim_start_matches('\\').to_ascii_lowercase()
 }
 
 /// One entry per distinct class name (first-encountered `ClassRef` wins —
@@ -101,6 +117,42 @@ pub(crate) fn build_maps(files: &[(Uri, Arc<FileIndex>)]) -> Vec<(Box<str>, Clas
     classes_by_lowercase_name
 }
 
+/// Build the exact-FQN maps (classes, functions, constants) once per revision.
+fn build_fqn_maps(
+    files: &[(Uri, Arc<FileIndex>)],
+) -> (
+    HashMap<Box<str>, ClassRef>,
+    HashMap<Box<str>, FunctionRef>,
+    HashMap<Box<str>, (u32, u32)>,
+) {
+    let mut classes: HashMap<Box<str>, ClassRef> = HashMap::new();
+    let mut functions: HashMap<Box<str>, FunctionRef> = HashMap::new();
+    let mut constants: HashMap<Box<str>, (u32, u32)> = HashMap::new();
+    for (file_idx, (_, idx)) in files.iter().enumerate() {
+        let file_idx = file_idx as u32;
+        for (cls_idx, cls) in idx.classes.iter().enumerate() {
+            let key: Box<str> = fqn_lookup_key(&cls.fqn).into();
+            classes.entry(key).or_insert(ClassRef {
+                file: file_idx,
+                class: cls_idx as u32,
+            });
+        }
+        for (fn_idx, function) in idx.functions.iter().enumerate() {
+            let key: Box<str> = fqn_lookup_key(&function.fqn).into();
+            functions.entry(key).or_insert(FunctionRef {
+                file: file_idx,
+                function: fn_idx as u32,
+            });
+        }
+        for (const_idx, constant) in idx.constants.iter().enumerate() {
+            constants
+                .entry(constant.clone())
+                .or_insert((file_idx, const_idx as u32));
+        }
+    }
+    (classes, functions, constants)
+}
+
 impl WorkspaceIndexData {
     /// Resolve a `ClassRef` back to its `(uri, class_def)` pair.
     pub fn at(&self, r: ClassRef) -> Option<(&Uri, &crate::index::file_index::ClassDef)> {
@@ -117,6 +169,24 @@ impl WorkspaceIndexData {
         let (uri, idx) = self.files.get(r.file as usize)?;
         let function = idx.functions.get(r.function as usize)?;
         Some((uri, function))
+    }
+
+    /// Look up a class-like by exact FQN (ASCII-case-insensitive, leading `\\`
+    /// ignored), without touching mir's loaded-class state.
+    pub fn class_by_fqn(&self, fqn: &str) -> Option<ClassRef> {
+        let key = fqn_lookup_key(fqn);
+        self.classes_by_fqn.get(key.as_str()).copied()
+    }
+
+    /// Look up a top-level function by exact FQN.
+    pub fn function_by_fqn(&self, fqn: &str) -> Option<FunctionRef> {
+        let key = fqn_lookup_key(fqn);
+        self.functions_by_fqn.get(key.as_str()).copied()
+    }
+
+    /// Look up a top-level constant by its exact declared name.
+    pub fn constant_by_name(&self, name: &str) -> Option<(u32, u32)> {
+        self.constants_by_name.get(name).copied()
     }
 
     /// Return the canonical FQN when exactly one workspace class has `name`
@@ -181,6 +251,7 @@ impl WorkspaceIndexData {
     /// the `workspace_index` salsa query instead.
     pub fn from_files(files: Vec<(Uri, Arc<FileIndex>)>) -> Self {
         let classes_by_lowercase_name = build_maps(&files);
+        let (classes_by_fqn, functions_by_fqn, constants_by_name) = build_fqn_maps(&files);
         let file_paths: Vec<Arc<str>> = files.iter().map(|(u, _)| Arc::from(u.as_str())).collect();
         let path_to_file_idx = file_paths
             .iter()
@@ -192,6 +263,9 @@ impl WorkspaceIndexData {
             file_paths,
             path_to_file_idx,
             classes_by_lowercase_name,
+            classes_by_fqn,
+            functions_by_fqn,
+            constants_by_name,
         }
     }
 }

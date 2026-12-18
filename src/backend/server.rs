@@ -307,11 +307,10 @@ fn completion_signature_and_docstring_for_symbol(
 }
 
 impl Backend {
-    /// Class-rename augmentation: migrate the class file along its PSR-4
-    /// prefix (strict whitelist — see
-    /// `editing::rename_psr4::class_file_migration`) and sync docblock and
-    /// string FQN spellings workspace-wide, the two channels mir's posting
-    /// lists don't index. Leaves `edit` untouched unless the cursor resolves
+    /// Class-rename augmentation: migrate the class file path (path-driven,
+    /// no Composer metadata — see `editing::rename_psr4::class_file_migration`)
+    /// and sync docblock and string FQN spellings workspace-wide, the two
+    /// channels mir's posting lists don't index. Leaves `edit` untouched unless the cursor resolves
     /// to a class-like declared in the workspace.
     async fn augment_class_rename(
         &self,
@@ -334,17 +333,23 @@ impl Backend {
         let symbol = mir_analyzer::Name::class(old.clone());
         let files = self.docs.reference_candidate_files(&symbol);
         let docs = Arc::clone(&self.docs);
-        let roots = (*self.root_paths.load_full()).clone();
+        let uri_path = uri.to_file_path().map(|p| p.into_owned());
         let (old_task, new_fqn_task, new_name_task) = (old, new_fqn, new_name.to_string());
         // Parsing every candidate file is blocking work — same offload shape
         // as the reference-lookup paths.
         let (extra, migration) = self
             .blocking("rename", move || {
+                let wi = docs.get_workspace_index_salsa();
                 // Only class-likes move files or need the FQN sync; functions,
                 // constants, methods and properties fall out here.
-                if docs.find_class_like(&old_task).is_none() {
+                let class_ref = docs.class_ref_by_fqn(&wi, &old_task);
+                if class_ref.is_none() && docs.find_class_like(&old_task).is_none() {
                     return (HashMap::new(), None);
                 }
+                let old_path = class_ref
+                    .and_then(|cr| wi.at(cr).map(|(uri, _)| uri.clone()))
+                    .and_then(|u| u.to_file_path().map(|p| p.into_owned()))
+                    .or(uri_path);
                 let old_needle = old_task.trim_start_matches('\\').to_string();
                 let old_lower = old_needle.to_ascii_lowercase();
                 let short_lower = crate::text::fqn_short_name(&old_needle).to_ascii_lowercase();
@@ -373,13 +378,16 @@ impl Backend {
                         extra.insert(file_uri, edits);
                     }
                 }
-                let entries = crate::editing::rename_psr4::project_psr4_entries(&roots);
-                let migration = crate::editing::rename_psr4::class_file_migration(
-                    &entries,
-                    &old_task,
-                    &new_name_task,
-                )
-                .filter(|(old_path, _)| old_path.is_file());
+                let migration = old_path
+                    .as_deref()
+                    .and_then(|old_path| {
+                        crate::editing::rename_psr4::class_file_migration(
+                            old_path,
+                            &old_task,
+                            &new_name_task,
+                        )
+                    })
+                    .filter(|(old_path, _)| old_path.is_file());
                 (extra, migration)
             })
             .await
@@ -540,11 +548,11 @@ impl LanguageServer for Backend {
             // Add new folders and kick off background scans for each.
             let (exclude_paths, include_paths, max_indexed_files) = {
                 let cfg = self.config.load();
-                let mut exclude = cfg.exclude_paths.clone();
-                if !cfg.index_vendor && !exclude.iter().any(|p| p == "vendor" || p == "vendor/") {
-                    exclude.push("vendor/".to_string());
-                }
-                (exclude, cfg.include_paths.clone(), cfg.max_indexed_files)
+                (
+                    cfg.exclude_paths.clone(),
+                    cfg.include_paths.clone(),
+                    cfg.max_indexed_files,
+                )
             };
             for added in &params.event.added {
                 if let Some(path) = added.uri.to_file_path().map(|c| c.into_owned()) {
@@ -1378,10 +1386,10 @@ impl LanguageServer for Backend {
                 let arg_edits = self.promoted_param_named_arg_edits(edit, old, new).await;
                 merge_rename_edits(edit, arg_edits);
             }
-            // Class renames also move the class file along its PSR-4 prefix
-            // and sync docblock/string FQN spellings — channels mir's
-            // postings never cover (see `editing::rename_psr4`). No-op unless
-            // the cursor names a class-like mapping onto one project entry.
+            // Class renames also move the class file path and sync
+            // docblock/string FQN spellings — channels mir's postings never
+            // cover (see `editing::rename_psr4`). No-op unless the cursor
+            // names an indexed class-like whose file stem follows convention.
             if let Some(edit) = edit.as_mut() {
                 self.augment_class_rename(
                     uri,
@@ -1559,6 +1567,36 @@ impl LanguageServer for Backend {
                                     .map(|(_, cls)| normalized_php_fqn(&cls.fqn).to_string())
                             })
                         };
+                        // Project-index class reference resolution (trait uses,
+                        // qualified names, imports, AST class sites) — covers
+                        // positions mir's symbol table has no entry for.
+                        if let Some(fqn) =
+                            crate::navigation::project_resolve::resolve_class_reference_at(
+                                &docs, &wi, &uri, &doc, position,
+                            )
+                        {
+                            if let Some(h) = docs
+                                .read_snapshot(|snap| class_hover_for_fqcn(snap, &fqn))
+                                .ok()
+                                .flatten()
+                            {
+                                return Some(h);
+                            }
+                            if let Some(cr) = wi.class_by_fqn(&fqn)
+                                && let Some((_, cls)) = wi.at(cr)
+                            {
+                                let kind = match cls.kind {
+                                    ClassKind::Class => "class",
+                                    ClassKind::Interface => "interface",
+                                    ClassKind::Trait => "trait",
+                                    ClassKind::Enum => "enum",
+                                };
+                                let sig = format!("{kind} {}", cls.name);
+                                return Some(hover_markup(crate::hover::formatting::wrap_php(
+                                    &sig,
+                                )));
+                            }
+                        }
                         // mir resolves the cursor class through imports, aliases and the
                         // namespace, so same-short-named classes can't be confused.
                         if let Some(offset) = crate::text::word_range_at(&source, position)
@@ -2216,9 +2254,30 @@ impl LanguageServer for Backend {
             if let Some(loc) = first_pass {
                 return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
             }
+            // Unified project-index class-reference resolution (trait uses,
+            // qualified names, imports) before the bare-name index fallback.
+            let wi = self.workspace_index_async().await;
+            {
+                let docs = Arc::clone(&self.docs);
+                let wi_task = Arc::clone(&wi);
+                let uri_task = uri.clone();
+                let doc = self.get_doc(uri);
+                let class_loc = self
+                    .blocking_gated(super::debug_gate::GATE_GOTO_DEFINITION, move || {
+                        let doc = doc?;
+                        let fqn = crate::navigation::project_resolve::resolve_class_reference_at(
+                            &docs, &wi_task, &uri_task, &doc, position,
+                        )?;
+                        crate::navigation::project_resolve::class_location_by_fqn(&wi_task, &fqn)
+                    })
+                    .await
+                    .flatten();
+                if let Some(loc) = class_loc {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
+                }
+            }
             // Second pass: background files via the aggregated workspace index
             // (line-only positions for anything not covered by a mention hit).
-            let wi = self.workspace_index_async().await;
             let docs = Arc::clone(&self.docs);
             let second_pass = self
                 .blocking("goto_declaration.index", move || {
@@ -2265,11 +2324,36 @@ impl LanguageServer for Backend {
             };
             let analysis = self.cached_analysis_async(uri).await;
             let docs = Arc::clone(&self.docs);
+            let wi = self.workspace_index_async().await;
 
             let results = self
                 .blocking_gated(super::debug_gate::GATE_GOTO_TYPE_DEFINITION, move || {
                     let fqns = type_class_fqns(&source, &doc, analysis.as_deref(), position);
-                    crate::navigation::mir_definition::mir_class_locations(&docs, &fqns)
+                    let mut locations: Vec<Location> = Vec::new();
+                    for fqn in &fqns {
+                        if let Some(loc) =
+                            crate::navigation::project_resolve::class_location_by_fqn(&wi, fqn)
+                        {
+                            locations.push(loc);
+                        }
+                    }
+                    if locations.is_empty() {
+                        return crate::navigation::mir_definition::mir_class_locations(
+                            &docs, &fqns,
+                        );
+                    }
+                    // Add any mir-resolved locations for FQNs not in the project
+                    // index (e.g. built-in/stub classes), deduped by location.
+                    if let Ok(more) =
+                        crate::navigation::mir_definition::mir_class_locations(&docs, &fqns)
+                    {
+                        for loc in more {
+                            if !locations.contains(&loc) {
+                                locations.push(loc);
+                            }
+                        }
+                    }
+                    Ok(locations)
                 })
                 .await
                 .unwrap_or_else(|| Ok(Vec::new()))?;
@@ -2318,17 +2402,12 @@ impl LanguageServer for Backend {
     ) -> Result<Option<Vec<TypeHierarchyItem>>> {
         guard_async_result("supertypes", async move {
             // Phase J: resolve parents via the aggregate, mention-index-narrowed.
-            // Pre-load any direct vendor supertypes via PSR-4 so they appear in the
-            // workspace index before the lookup runs.
+            // Every workspace file (including vendor-like directories) is
+            // already part of the project index; supertypes are resolved by
+            // exact FQN without any Composer/PSR-4 lookup.
             let wi = self.workspace_index_async().await;
             let Some(item_fqn) = crate::navigation::type_hierarchy::item_fqn(&params.item) else {
                 return Ok(None);
-            };
-            let loaded_new = self.ensure_direct_supertypes_loaded(item_fqn, &wi).await;
-            let wi = if loaded_new {
-                self.workspace_index_async().await
-            } else {
-                wi
             };
             let docs = Arc::clone(&self.docs);
             let item_fqn = item_fqn.to_owned();

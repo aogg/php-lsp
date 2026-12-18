@@ -23,6 +23,7 @@
 //! Everything here is best-effort by design — a missing or half-understood
 //! generated file contributes no candidates instead of failing the lookup,
 //! and a candidate only ever resolves to a file that exists on disk.
+#![allow(dead_code)]
 #![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 use std::path::{Path, PathBuf};

@@ -4,7 +4,7 @@ declaration and imports the class in global callers.
 ===request===
 will_rename_files lib/User.php src/User.php
 ===disk:composer.json===
-{"autoload": {"psr-4": {"App\\": "src/", "": "lib/"}}}
+{"name": "demo/no-mapping"}
 ===disk:lib/Repo.php===
 <?php
 
@@ -17,6 +17,12 @@ class Repo
         return new User();
     }
 }
+===disk:src/Anchor.php===
+<?php
+
+namespace App;
+
+class Anchor {}
 ===file:lib/User.php===
 <?php
 
