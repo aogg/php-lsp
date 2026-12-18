@@ -9,7 +9,7 @@ use php_ast::{ClassMemberKind, EnumMemberKind, NamespaceBody, Stmt, StmtKind, Vi
 use tower_lsp_server::ls_types::Position;
 
 use crate::document::ast::{ParsedDoc, SourceView};
-use crate::lang::docblock::{docblock_before, parse_docblock};
+use crate::lang::docblock::{DocMixin, docblock_before, parse_docblock};
 
 pub fn parent_class_name(doc: &ParsedDoc, class_name: &str) -> Option<String> {
     parent_in_stmts(&doc.program().stmts, class_name)
@@ -317,13 +317,15 @@ fn collect_members_stmts(
     None
 }
 
-/// Return the `@mixin` class names declared in `class_name`'s docblock.
-pub fn mixin_classes_of(doc: &ParsedDoc, class_name: &str) -> Vec<String> {
+/// Return the `@mixin` entries declared in `class_name`'s docblock: the
+/// target class name plus an optional trailing alias
+/// (`@mixin Target Alias` — see [`DocMixin`]).
+pub fn mixin_classes_of(doc: &ParsedDoc, class_name: &str) -> Vec<DocMixin> {
     let source = doc.source();
     mixin_classes_in_stmts(source, &doc.program().stmts, class_name)
 }
 
-fn mixin_classes_in_stmts(source: &str, stmts: &[Stmt<'_, '_>], class_name: &str) -> Vec<String> {
+fn mixin_classes_in_stmts(source: &str, stmts: &[Stmt<'_, '_>], class_name: &str) -> Vec<DocMixin> {
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Class(c)
@@ -864,5 +866,24 @@ mod tests {
             .find(|(n, _, _)| n == "find")
             .map(|(_, _, p)| *p);
         assert_eq!(find_has_params, Some(true));
+    }
+
+    #[test]
+    fn mixin_classes_of_carries_target_and_alias() {
+        let src = "<?php\nclass Mx {}\n/**\n * @mixin Mx Alias\n * @mixin Plain\n */\nclass Host {}";
+        let doc = ParsedDoc::parse(src.to_string());
+        let mixins = mixin_classes_of(&doc, "Host");
+        assert_eq!(mixins.len(), 2);
+        assert_eq!(mixins[0].target, "Mx");
+        assert_eq!(mixins[0].alias.as_deref(), Some("Alias"));
+        assert_eq!(mixins[1].target, "Plain");
+        assert_eq!(mixins[1].alias, None);
+    }
+
+    #[test]
+    fn mixin_classes_of_class_without_docblock_is_empty() {
+        let src = "<?php\nclass Host {}";
+        let doc = ParsedDoc::parse(src.to_string());
+        assert!(mixin_classes_of(&doc, "Host").is_empty());
     }
 }

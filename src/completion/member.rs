@@ -197,6 +197,31 @@ fn all_members(
     // (class, inherited, owner whose protected access applies)
     let mut queue: Vec<(String, bool, String)> =
         vec![(class_name.to_string(), false, class_name.to_string())];
+    // `@mixin Target Alias` display identities: resolved target FQN → alias.
+    // Members of an aliased mixin are labelled `Alias->member` (completion
+    // label and popup-hover detail) while resolution keeps using the real
+    // target class. Seeded from the doc that defines the receiver class —
+    // mir's class table only carries mixin target names, so the alias must
+    // come from the raw docblock; mixins of further ancestors are aliased by
+    // the AST path below when their defining doc is scanned.
+    let mut mixin_alias: HashMap<String, String> = HashMap::new();
+    let root_short = fqn_short_name(class_name).to_string();
+    let root_doc_arc = find_class_doc.and_then(|f| f(class_name));
+    let root_doc: &ParsedDoc = root_doc_arc.as_deref().unwrap_or(doc);
+    for m in mixin_classes_of(root_doc, &root_short) {
+        if let Some(alias) = m.alias {
+            let resolved = resolve_class_ref(root_doc, &root_short, &m.target);
+            mixin_alias.insert(resolved.clone(), alias.clone());
+            // mir's class table reports mixin targets under their as-written
+            // spelling, which differs from `resolve_class_ref`'s import-
+            // resolved form when the tag used a short name backed by a
+            // `use` import. Register both so the display identity survives
+            // either reporting.
+            if resolved != m.target {
+                mixin_alias.entry(m.target.clone()).or_insert(alias.clone());
+            }
+        }
+    }
     let mut is_root = true;
     while let Some((current, inherited, owner)) = queue.pop() {
         if !visited.insert(current.clone()) {
@@ -215,6 +240,7 @@ fn all_members(
                 is_static,
                 &wants_method,
                 scope,
+                mixin_alias_of(&mixin_alias, &current),
                 &mut items,
                 &mut seen_names,
             );
@@ -234,12 +260,32 @@ fn all_members(
                 })
                 .collect();
             if !is_static {
-                next.extend(
-                    class_like
-                        .mixins()
-                        .iter()
-                        .map(|m| (m.to_string(), true, m.to_string())),
-                );
+                // Aliases declared on `current`'s own docblock: the mir
+                // class table carries mixin targets only, so register the
+                // display identities here before the targets are queued —
+                // the same registration the AST fallback below performs
+                // from the defining doc.
+                if let Some(cur_doc) = find_class_doc.and_then(|f| f(&current)) {
+                    let cur_short = fqn_short_name(&current);
+                    for m in mixin_classes_of(&cur_doc, cur_short) {
+                        if let Some(alias) = m.alias {
+                            let resolved = resolve_class_ref(&cur_doc, cur_short, &m.target);
+                            mixin_alias.insert(resolved, alias);
+                        }
+                    }
+                }
+                next.extend(class_like.mixins().iter().map(|m| {
+                    // mir 0.102's docblock parser stores the whole `@mixin`
+                    // body up to the first `<` as one entry, so a trailing
+                    // display alias (`@mixin Target Alias`) rides along inside
+                    // the same entry (`Target Alias`). Queue the target token
+                    // only: the display alias is applied from the raw docblock
+                    // via `mixin_alias` above, while queueing the whole string
+                    // would resolve neither in mir's class table nor in the
+                    // AST fallback and silently drop the mixin's members.
+                    let target = m.split_whitespace().next().unwrap_or(m);
+                    (target.to_string(), true, target.to_string())
+                }));
             }
             // `queue` is a stack: push in reverse so traits are visited before the parent.
             queue.extend(next.into_iter().rev());
@@ -300,6 +346,12 @@ fn all_members(
                 // class elsewhere in the workspace declares a method of
                 // the same name — see resolve_static_receiver's FQN note.
                 item.data = Some(serde_json::json!({ "class": current }));
+                apply_mixin_alias(
+                    &mut item,
+                    &name,
+                    mixin_alias_of(&mixin_alias, &current),
+                    &current,
+                );
                 items.push(item);
             }
         }
@@ -316,13 +368,20 @@ fn all_members(
                     // the $ is syntactically required. Instance access ($obj->prop) must NOT
                     // insert the $, or the client produces `$obj->$prop` (invalid PHP).
                     let insert_text = if is_static { None } else { Some(name.clone()) };
-                    items.push(CompletionItem {
+                    let mut item = CompletionItem {
                         label,
                         kind: Some(CompletionItemKind::PROPERTY),
                         detail,
                         insert_text,
                         ..Default::default()
-                    });
+                    };
+                    apply_mixin_alias(
+                        &mut item,
+                        &format!("${name}"),
+                        mixin_alias_of(&mixin_alias, &current),
+                        &current,
+                    );
+                    items.push(item);
                 }
             }
         }
@@ -339,8 +398,14 @@ fn all_members(
             }
         } else {
             for mixin in mixin_classes_of(d, short) {
-                let mixin = resolve_class_ref(d, short, &mixin);
-                queue.push((mixin.clone(), true, mixin));
+                let resolved = resolve_class_ref(d, short, &mixin.target);
+                // Aliased mixins may also hang off ancestor classes in the
+                // AST path — register their display identity before the
+                // target's members are emitted.
+                if let Some(alias) = mixin.alias {
+                    mixin_alias.insert(resolved.clone(), alias);
+                }
+                queue.push((resolved.clone(), true, resolved));
             }
         }
         for trait_name in members.trait_uses {
@@ -399,12 +464,14 @@ fn mir_name_candidates(doc: &ParsedDoc, name: &str) -> impl Iterator<Item = Stri
     resolved.into_iter().chain(std::iter::once(name.to_owned()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_mir_members(
     class_like: &ClassLike,
     inherited: bool,
     is_static: bool,
     wants_method: &dyn Fn(&str, bool) -> bool,
     scope: Scope,
+    alias_prefix: Option<&str>,
     items: &mut Vec<CompletionItem>,
     seen_names: &mut HashSet<String>,
 ) {
@@ -421,6 +488,7 @@ fn push_mir_members(
                 !method.params.is_empty(),
             );
             item.data = Some(serde_json::json!({ "class": owner }));
+            apply_mixin_alias(&mut item, &method.name, alias_prefix, &owner);
             items.push(item);
         }
     }
@@ -437,13 +505,15 @@ fn push_mir_members(
             let detail = (!is_static && prop.has_native_readonly).then(|| "readonly".to_string());
             // `Class::$prop` needs the `$`; `$obj->prop` must not get it.
             let insert_text = (!is_static).then(|| prop.name.to_string());
-            items.push(CompletionItem {
-                label,
+            let mut item = CompletionItem {
+                label: label.clone(),
                 kind: Some(CompletionItemKind::PROPERTY),
                 detail,
                 insert_text,
                 ..Default::default()
-            });
+            };
+            apply_mixin_alias(&mut item, &label, alias_prefix, &owner);
+            items.push(item);
         }
     }
     if is_static {
@@ -466,6 +536,45 @@ fn push_mir_members(
             }
         }
     }
+}
+
+/// Apply the `@mixin Target Alias` display form to a member item when the
+/// member comes from an aliased mixin: the label (and the completion popup's
+/// hover detail) shows `Alias->member` / `@mixin Target as Alias`, while
+/// `insert_text` (set by the caller before this runs) and `filter_text` keep
+/// the bare member name so insertion and typed filtering stay unchanged.
+/// Items without an alias prefix are left untouched — the no-alias merge
+/// behaves exactly as before.
+fn apply_mixin_alias(item: &mut CompletionItem, name: &str, alias: Option<&str>, target: &str) {
+    let Some(alias) = alias else {
+        return;
+    };
+    item.label = format!("{alias}->{name}");
+    item.filter_text = Some(name.to_string());
+    // Keep the `readonly` detail when present; the mixin origin only fills an
+    // otherwise-empty detail.
+    if item.detail.is_none() {
+        item.detail = Some(format!("@mixin {target} as {alias}"));
+    }
+}
+
+/// Look up the alias registered for `class` (a queue entry: the resolved
+/// target FQN). Tolerates both `\`-prefixed and bare spellings because the
+/// mir path reports mixin names in mir's own spelling while the AST path
+/// stores the `resolve_class_ref`-normalized one.
+fn mixin_alias_of<'a>(mixin_alias: &'a HashMap<String, String>, class: &str) -> Option<&'a str> {
+    if let Some(alias) = mixin_alias.get(class) {
+        return Some(alias.as_str());
+    }
+    if let Some(bare) = class.strip_prefix('\\')
+        && let Some(alias) = mixin_alias.get(bare)
+    {
+        return Some(alias.as_str());
+    }
+    if let Some(alias) = mixin_alias.get(&format!("\\{class}")) {
+        return Some(alias.as_str());
+    }
+    None
 }
 
 /// The name written before the `::` that ends at `position`.
@@ -740,4 +849,127 @@ fn extract_new_class_before_arrow(text: &str) -> Option<String> {
     // Keep the exact source spelling. The caller resolves imports and only
     // accepts a short name when no stronger class identity is available.
     Some(class)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Aliased `@mixin`: members of `Macros` surface as `Alias->member`
+    /// labels (plus an `@mixin Target as Alias` origin detail) while
+    /// insertion (`insert_text`) and typed filtering (`filter_text`) keep
+    /// the bare member names.
+    #[test]
+    fn aliased_mixin_members_get_alias_prefix_labels() {
+        let src = "<?php\nclass Macros {\n    public function run(int $x): void {}\n    public $state;\n}\n/**\n * @mixin Macros Alias\n */\nclass Host {}";
+        let doc = ParsedDoc::parse(src.to_string());
+        let items = all_instance_members("Host", &doc, &[], None, None, None);
+
+        let run = items
+            .iter()
+            .find(|i| i.filter_text.as_deref() == Some("run"))
+            .expect("aliased mixin method should be offered");
+        assert_eq!(run.label, "Alias->run");
+        assert_eq!(run.insert_text.as_deref(), Some("run($1)"));
+        assert!(
+            run.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("@mixin Macros as Alias")),
+            "expected @mixin origin detail, got: {:?}",
+            run.detail
+        );
+
+        let state = items
+            .iter()
+            .find(|i| i.filter_text.as_deref() == Some("$state"))
+            .expect("aliased mixin property should be offered");
+        assert_eq!(state.label, "Alias->$state");
+        assert_eq!(state.insert_text.as_deref(), Some("state"));
+    }
+
+    /// No trailing alias: the merge output is the previous behaviour —
+    /// plain labels, no filter-text or detail additions.
+    #[test]
+    fn unaliased_mixin_members_keep_plain_labels() {
+        let src = "<?php\nclass Macros {\n    public function run(): void {}\n}\n/**\n * @mixin Macros\n */\nclass Host {}";
+        let doc = ParsedDoc::parse(src.to_string());
+        let items = all_instance_members("Host", &doc, &[], None, None, None);
+
+        let run = items
+            .iter()
+            .find(|i| i.label == "run")
+            .expect("mixin method should be offered");
+        assert_eq!(run.insert_text.as_deref(), Some("run()"));
+        assert_eq!(run.filter_text, None);
+        assert_eq!(run.detail, None);
+    }
+
+    /// Conflict rule: an alias identical to the target's short name
+    /// (case-insensitive comparison — PHP class names are case-insensitive)
+    /// is redundant and normalised away at parse time, so the merge keeps
+    /// plain labels.
+    #[test]
+    fn alias_identical_to_target_short_name_keeps_plain_labels() {
+        let src = "<?php\nclass Macros {\n    public function run(): void {}\n}\n/**\n * @mixin Macros macros\n */\nclass Host {}";
+        let doc = ParsedDoc::parse(src.to_string());
+        let items = all_instance_members("Host", &doc, &[], None, None, None);
+        assert!(
+            items.iter().any(|i| i.label == "run"),
+            "plain label expected, got: {:?}",
+            items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+        assert!(
+            items.iter().all(|i| !i.label.contains("->")),
+            "no aliased labels expected"
+        );
+    }
+
+    /// When an aliased mixin member name collides with a member of the host
+    /// class itself, the host member wins: it is emitted first and
+    /// `seen_names` dedups by bare member name — the same precedence the
+    /// plain `@mixin` merge has always had.
+    #[test]
+    fn host_member_wins_over_same_named_aliased_mixin_member() {
+        let src = "<?php\nclass Macros {\n    public function run(): void {}\n}\n/**\n * @mixin Macros Alias\n */\nclass Host {\n    public function run(): void {}\n}";
+        let doc = ParsedDoc::parse(src.to_string());
+        let items = all_instance_members("Host", &doc, &[], None, None, None);
+        let runs: Vec<&CompletionItem> = items.iter().filter(|i| i.label == "run").collect();
+        assert_eq!(
+            runs.len(),
+            1,
+            "run offered once, got: {:?}",
+            items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+        assert_eq!(runs[0].label, "run", "host's own member keeps the plain label");
+        assert_eq!(
+            runs[0].filter_text,
+            None,
+            "the aliased duplicate is dropped by bare-name dedup, so the \
+             surviving plain item carries no filter_text"
+        );
+        assert_eq!(
+            runs[0]
+                .data
+                .as_ref()
+                .and_then(|d| d.get("class"))
+                .and_then(|c| c.as_str()),
+            Some("Host")
+        );
+    }
+
+    /// Aliases declared on an ancestor's docblock also apply to the subclass:
+    /// the AST merge registers them when the ancestor's defining doc is
+    /// scanned, so completing on `Host` (which inherits the `@mixin` from
+    /// `Base`) still labels the mixin's members `Alias->member`.
+    #[test]
+    fn ancestor_docblock_alias_applies_to_subclass_members() {
+        let src = "<?php\nclass Macros {\n    public function run(): void {}\n}\n/**\n * @mixin Macros Alias\n */\nclass Base {}\nclass Host extends Base {}";
+        let doc = ParsedDoc::parse(src.to_string());
+        let items = all_instance_members("Host", &doc, &[], None, None, None);
+        let run = items
+            .iter()
+            .find(|i| i.filter_text.as_deref() == Some("run"))
+            .expect("aliased ancestor mixin method should be offered");
+        assert_eq!(run.label, "Alias->run");
+    }
 }

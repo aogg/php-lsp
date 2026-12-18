@@ -667,23 +667,27 @@ pub fn filtered_completions_at(
                             let prefix = before.strip_prefix(pre_arrow).unwrap_or("").to_string();
                             if !prefix.is_empty() {
                                 let fq = crate::text::FuzzyQuery::new(&prefix);
-                                items.retain(|i| {
-                                    let match_against = if i.label.starts_with('$') {
-                                        i.label.strip_prefix('$').unwrap_or(&i.label)
-                                    } else {
-                                        &i.label
-                                    };
-                                    fq.camel_match(match_against)
-                                });
+                                // `@mixin Target Alias` member items keep the
+                                // bare member name in `filter_text` (see
+                                // member.rs's apply_mixin_alias); the display
+                                // label `Alias->member` is neither a prefix
+                                // nor a camel abbreviation of what the user
+                                // typed, so match and rank against the bare
+                                // name instead of the label.
+                                fn match_against(i: &CompletionItem) -> &str {
+                                    let candidate =
+                                        i.filter_text.as_deref().unwrap_or(&i.label);
+                                    candidate.strip_prefix('$').unwrap_or(candidate)
+                                }
+                                items.retain(|i| fq.camel_match(match_against(i)));
                                 for item in &mut items {
-                                    let match_against = if item.label.starts_with('$') {
-                                        item.label.strip_prefix('$').unwrap_or(&item.label)
-                                    } else {
-                                        &item.label
-                                    };
-                                    item.sort_text =
-                                        Some(crate::text::camel_sort_key(&prefix, match_against));
-                                    item.filter_text = Some(item.label.clone());
+                                    item.sort_text = Some(crate::text::camel_sort_key(
+                                        &prefix,
+                                        match_against(item),
+                                    ));
+                                    if item.filter_text.is_none() {
+                                        item.filter_text = Some(item.label.clone());
+                                    }
                                 }
                             }
                             return items;
@@ -1152,5 +1156,30 @@ mod tests {
         };
         let result = resolve_attribute_class(src, pos);
         assert!(result.is_none(), "should not match regular function call");
+    }
+
+    /// `@mixin Target Alias` member items are labelled `Alias->member` with
+    /// the bare member name kept in `filter_text`; the no-trigger arrow path
+    /// must match and rank the typed prefix against that bare name — the
+    /// label is neither a prefix nor a camel abbreviation of `ru`, so
+    /// matching against the label would drop the item entirely.
+    #[test]
+    fn aliased_mixin_member_survives_typed_arrow_prefix() {
+        let src = "<?php\nclass Macros {\n    public function run(): void {}\n}\n/**\n * @mixin Macros Alias\n */\nclass Host {}\n(new Host())->ru";
+        let doc = ParsedDoc::parse(src.to_string());
+        let ctx = CompletionCtx {
+            source: Some(src),
+            position: Some(Position {
+                line: src.lines().count() as u32 - 1,
+                character: "(new Host())->ru".chars().count() as u32,
+            }),
+            ..Default::default()
+        };
+        let items = filtered_completions_at(&doc, &[], None, &ctx);
+        let run = items
+            .iter()
+            .find(|i| i.label == "Alias->run")
+            .expect("aliased mixin method should survive typed-prefix filtering");
+        assert_eq!(run.filter_text.as_deref(), Some("run"));
     }
 }

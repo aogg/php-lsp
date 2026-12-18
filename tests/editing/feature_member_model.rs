@@ -390,6 +390,118 @@ function f(Model $m) { $m->$0 }
     .assert_eq(&members(&out));
 }
 
+/// Completion labels offered for a `textDocument/completion` request.
+fn completion_labels(resp: &serde_json::Value) -> Vec<String> {
+    let items = match &resp["result"] {
+        v if v.is_array() => v.as_array().cloned().unwrap_or_default(),
+        v if v["items"].is_array() => v["items"].as_array().cloned().unwrap_or_default(),
+        _ => vec![],
+    };
+    items
+        .iter()
+        .filter_map(|i| i["label"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Real-path regression (LSP over-the-wire, mir session active): a trailing
+/// display alias on `@mixin Target Alias` must not stop the target's members
+/// from being offered. mir 0.102 stores the aliased tag as the single entry
+/// `Target Alias`, which resolves nowhere; the completion queue has to keep
+/// only the target token while labelling the members `Alias->member`.
+#[tokio::test]
+async fn aliased_mixin_members_surfaced_in_real_completion_path() {
+    let mut s = TestServer::new().await;
+    s.validate_syntax(false);
+    let opened = s
+        .open_fixture(
+            r#"//- /src/App/TraitFeature.php
+<?php
+namespace App;
+
+trait TraitFeature {
+    public function featureA(): void {}
+}
+
+//- /src/App/Container.php
+<?php
+namespace App;
+
+/**
+ * @mixin \App\TraitFeature MixAlias
+ */
+class Container {
+    public function get(): mixed { return null; }
+}
+
+//- /src/Script.php
+<?php
+
+$container = new \App\Container();
+$container->$0
+"#,
+        )
+        .await;
+    let c = opened.cursor().clone();
+    let resp = s.completion(&c.path, c.line, c.character).await;
+    let labels = completion_labels(&resp);
+    assert!(
+        labels.iter().any(|l| l == "MixAlias->featureA"),
+        "aliased mixin member must be offered as `MixAlias->featureA`, got: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "get"),
+        "the host class's own members must stay, got: {labels:?}"
+    );
+}
+
+/// No trailing alias: the same real path keeps the previous behaviour —
+/// the mixin's members surface under their bare names.
+#[tokio::test]
+async fn unaliased_mixin_members_keep_bare_labels_in_real_completion_path() {
+    let mut s = TestServer::new().await;
+    s.validate_syntax(false);
+    let opened = s
+        .open_fixture(
+            r#"//- /src/App/TraitFeature.php
+<?php
+namespace App;
+
+trait TraitFeature {
+    public function featureA(): void {}
+}
+
+//- /src/App/Container.php
+<?php
+namespace App;
+
+/**
+ * @mixin \App\TraitFeature
+ */
+class Container {
+    public function get(): mixed { return null; }
+}
+
+//- /src/Script.php
+<?php
+
+$container = new \App\Container();
+$container->$0
+"#,
+        )
+        .await;
+    let c = opened.cursor().clone();
+    let resp = s.completion(&c.path, c.line, c.character).await;
+    let labels = completion_labels(&resp);
+    assert!(
+        labels.iter().any(|l| l == "featureA"),
+        "unaliased mixin member must keep its bare label, got: {labels:?}"
+    );
+    assert!(
+        labels.iter().all(|l| !l.contains("->")),
+        "no alias-prefixed labels expected without a trailing alias, got: {labels:?}"
+    );
+}
+
 #[tokio::test]
 async fn private_trait_members_are_offered_inside_the_using_class() {
     let mut s = TestServer::new().await;

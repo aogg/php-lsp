@@ -1065,8 +1065,6 @@ impl LanguageServer for Backend {
             if item.documentation.is_some() && item.detail.is_some() {
                 return Ok(item);
             }
-            // Strip trailing ':' from named-argument labels (e.g. "param:") before lookup.
-            let name = item.label.trim_end_matches(':').to_string();
             // Method items carry their owning class and function items their
             // FQN in `data` (see member.rs's all_members, symbols.rs) so
             // same-named symbols elsewhere don't resolve to whichever is
@@ -1077,6 +1075,21 @@ impl LanguageServer for Backend {
                     .and_then(|d| d.get(key))
                     .and_then(|v| v.as_str())
             };
+            // Strip trailing ':' from named-argument labels (e.g. "param:")
+            // before lookup. `@mixin Target Alias` member items are labelled
+            // `Alias->member` with the bare member name kept in
+            // `filter_text` (see member.rs's apply_mixin_alias); resolve
+            // against that bare name so the signature/doc lookup still finds
+            // the member. Every other producer either leaves `filter_text`
+            // unset or copies the label into it, so this changes nothing for
+            // them.
+            let name = if data_str("class").is_some() {
+                item.filter_text.as_deref().unwrap_or(&item.label)
+            } else {
+                item.label.as_str()
+            }
+            .trim_end_matches(':')
+            .to_string();
             let symbol =
                 completion_symbol_from_item(&name, item.kind, data_str("class"), data_str("fqn"));
             let need_detail = item.detail.is_none();

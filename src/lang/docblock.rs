@@ -94,8 +94,8 @@ pub struct Docblock {
     pub see: Vec<String>,
     /// `@template T` or `@template T of BaseClass`
     pub templates: Vec<DocTemplate>,
-    /// `@mixin ClassName`
-    pub mixins: Vec<String>,
+    /// `@mixin Target [Alias]` — target class plus an optional trailing alias.
+    pub mixins: Vec<DocMixin>,
     /// `true` when the doc is `{@inheritDoc}` / `@inheritDoc` with no other content.
     pub is_inherit_doc: bool,
     /// `@psalm-type Alias = TypeExpr` / `@phpstan-type Alias = TypeExpr`
@@ -136,6 +136,29 @@ pub struct DocTypeAlias {
     pub name: String,
     /// Right-hand side type expression, e.g. `string|int`.
     pub type_expr: String,
+}
+
+/// `@mixin Target [Alias]` — a mixed-in class with an optional trailing alias.
+///
+/// `@mixin \Ns\Class Alias` exposes `Class`'s members under `Alias` (member
+/// completion labels show `Alias->member`, the class hover shows
+/// `` `Target` as `Alias` ``); without the trailing word the target class
+/// name is used directly, as before.
+#[derive(Debug, PartialEq)]
+pub struct DocMixin {
+    /// The mixed-in class name as written, e.g. `\Ns\Class`.
+    pub target: String,
+    /// Trailing alias from `@mixin Target Alias`. `None` when absent —
+    /// consumers then key members by `target` itself.
+    pub alias: Option<String>,
+}
+
+impl DocMixin {
+    /// The identity this mixin's members are exposed under: the alias when
+    /// one was written, else the target name.
+    pub fn display_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.target)
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -242,7 +265,12 @@ impl Docblock {
             }
         }
         for m in &self.mixins {
-            out.push_str(&format!("**@mixin** `{}`\n", m));
+            match &m.alias {
+                Some(alias) => {
+                    out.push_str(&format!("**@mixin** `{}` as `{}`\n", m.target, alias))
+                }
+                None => out.push_str(&format!("**@mixin** `{}`\n", m.display_name())),
+            }
         }
         for ta in &self.type_aliases {
             if ta.type_expr.is_empty() {
@@ -408,6 +436,50 @@ pub fn parse_docblock(raw: &str) -> Docblock {
         })
         .collect();
 
+    // Parse `@mixin` bodies from the raw tags: `Target` -> alias=None,
+    // `Target Alias` -> alias=Some("Alias"). mir's parser keeps only the
+    // target type, so the trailing alias has to come from the raw tag text.
+    // A trailing alias naming the same class as the target (short-name
+    // comparison, case-insensitive — PHP class names are case-insensitive)
+    // is redundant and normalised to `None`, keeping the no-alias behaviour.
+    let mut mixins: Vec<DocMixin> = raw_doc
+        .tags
+        .iter()
+        .filter(|t| t.name == "mixin" || t.name == "psalm-mixin" || t.name == "phpstan-mixin")
+        .filter_map(|t| {
+            // Same phpdoc-parser leak workaround as `@template` above: a tag
+            // body can leak the following `@tag` lines; truncate at the first
+            // `@`-prefixed token.
+            let body_full = t.body.as_ref().map(flatten_phpdoc_text).unwrap_or_default();
+            let body: String = body_full
+                .split_whitespace()
+                .take_while(|tok| !tok.starts_with('@'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut iter = body.split_whitespace();
+            let target = iter.next()?.to_string();
+            let target_short = crate::text::fqn_short_name(&target);
+            let alias = iter
+                .next()
+                .map(str::to_string)
+                .filter(|alias| !alias.eq_ignore_ascii_case(target_short));
+            Some(DocMixin { target, alias })
+        })
+        .collect();
+    // Tag shapes the raw parser didn't surface (mir-only variants): keep the
+    // previous behaviour by carrying mir's targets without an alias instead
+    // of dropping the entries.
+    if mixins.is_empty() {
+        mixins = mir
+            .mixins
+            .iter()
+            .map(|m| DocMixin {
+                target: m.clone(),
+                alias: None,
+            })
+            .collect();
+    }
+
     let properties: Vec<DocProperty> = mir
         .properties
         .iter()
@@ -486,7 +558,7 @@ pub fn parse_docblock(raw: &str) -> Docblock {
         throws,
         see: mir.see.clone(),
         templates,
-        mixins: mir.mixins,
+        mixins,
         type_aliases,
         properties,
         methods,
@@ -939,7 +1011,54 @@ mod tests {
         let raw = "/**\n * @mixin SomeTrait\n */";
         let db = parse_docblock(raw);
         assert_eq!(db.mixins.len(), 1);
-        assert_eq!(db.mixins[0], "SomeTrait");
+        assert_eq!(db.mixins[0].target, "SomeTrait");
+        assert_eq!(db.mixins[0].alias, None);
+    }
+
+    #[test]
+    fn parses_mixin_tag_with_alias() {
+        let raw = "/**\n * @mixin \\App\\Support\\Str Strable\n */";
+        let db = parse_docblock(raw);
+        assert_eq!(db.mixins.len(), 1);
+        assert_eq!(db.mixins[0].target, "\\App\\Support\\Str");
+        assert_eq!(db.mixins[0].alias.as_deref(), Some("Strable"));
+        assert_eq!(db.mixins[0].display_name(), "Strable");
+    }
+
+    #[test]
+    fn parses_two_mixins_one_with_alias() {
+        let raw = "/**\n * @mixin \\A\\Guard\n * @mixin \\B\\Events Bus\n */";
+        let db = parse_docblock(raw);
+        assert_eq!(db.mixins.len(), 2);
+        assert_eq!(db.mixins[0].target, "\\A\\Guard");
+        assert_eq!(db.mixins[0].alias, None);
+        assert_eq!(db.mixins[1].target, "\\B\\Events");
+        assert_eq!(db.mixins[1].alias.as_deref(), Some("Bus"));
+    }
+
+    /// Alias rule: an alias naming the same class as its target (short-name,
+    /// case-insensitive comparison) is redundant and normalised to `None`, so
+    /// `@mixin Str Str` / `@mixin \A\Str str` behave exactly like `@mixin Str`.
+    #[test]
+    fn alias_same_as_target_short_name_is_redundant() {
+        let raw = "/**\n * @mixin Str str\n * @mixin \\A\\Events Evt\n */";
+        let db = parse_docblock(raw);
+        assert_eq!(db.mixins.len(), 2);
+        assert_eq!(db.mixins[0].target, "Str");
+        assert_eq!(db.mixins[0].alias, None);
+        // A non-colliding alias on the next tag is kept untouched.
+        assert_eq!(db.mixins[1].alias.as_deref(), Some("Evt"));
+    }
+
+    /// psalm/phpstan tag spellings parse through the same raw-tag path, so
+    /// they carry a trailing alias too.
+    #[test]
+    fn parses_psalm_mixin_tag_with_alias() {
+        let raw = "/**\n * @psalm-mixin \\App\\Support\\Str Strable\n */";
+        let db = parse_docblock(raw);
+        assert_eq!(db.mixins.len(), 1);
+        assert_eq!(db.mixins[0].target, "\\App\\Support\\Str");
+        assert_eq!(db.mixins[0].alias.as_deref(), Some("Strable"));
     }
 
     #[test]
@@ -975,7 +1094,10 @@ mod tests {
     #[test]
     fn to_markdown_shows_mixin() {
         let db = Docblock {
-            mixins: vec!["SomeTrait".to_string()],
+            mixins: vec![DocMixin {
+                target: "SomeTrait".to_string(),
+                alias: None,
+            }],
             ..Default::default()
         };
         let md = db.to_markdown();
@@ -985,6 +1107,25 @@ mod tests {
             md
         );
         assert!(md.contains("SomeTrait"), "expected SomeTrait in markdown");
+    }
+
+    /// Hover text for an aliased mixin shows both the target and the alias:
+    /// ``**@mixin** `Target` as `Alias` ``.
+    #[test]
+    fn to_markdown_shows_mixin_target_and_alias() {
+        let db = Docblock {
+            mixins: vec![DocMixin {
+                target: "\\App\\Support\\Str".to_string(),
+                alias: Some("Strable".to_string()),
+            }],
+            ..Default::default()
+        };
+        let md = db.to_markdown();
+        assert!(
+            md.contains("**@mixin** `\\App\\Support\\Str` as `Strable`"),
+            "expected target+alias @mixin line in markdown, got: {}",
+            md
+        );
     }
 
     #[test]
