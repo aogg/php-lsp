@@ -4,11 +4,13 @@
 ///   1. `php-cs-fixer` (preferred — PSR-12 rules)
 ///   2. `phpcbf` (PHP_CodeSniffer)
 ///
-/// If neither tool is found the handler returns `Ok(None)` so the editor
-/// shows a gentle "formatter not available" message rather than an error.
+/// If neither tool is found the handler falls back to a built-in lightweight
+/// formatter (see `format_fallback`): brace-depth line re-indentation with an
+/// auto-detected indent unit, trailing-whitespace stripping, and a single
+/// final newline — no PSR-12 style rules, idempotent, minimal edits.
 ///
-/// Both handlers write the source to a temporary file, run the formatter
-/// in-place, read the result, then return a single `TextEdit` that replaces
+/// External handlers write the source to the tool's stdin, read the result,
+/// then return a single `TextEdit` that replaces
 /// the entire document (simplest correct approach for whole-file formatting).
 /// Range formatting narrows the edit to the requested line span.
 use std::process::Command;
@@ -17,13 +19,22 @@ use tower_lsp_server::ls_types::{Position, Range, TextEdit};
 
 use crate::text::end_position;
 
+/// Built-in fallback used when no external formatter is available. Kept in a
+/// sibling file via `#[path]` so `src/editing/mod.rs` needs no new entry.
+#[path = "format_fallback.rs"]
+mod format_fallback;
+
 /// Long enough for a cold php-cs-fixer start on a large file.
 const FORMATTER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Format `source` with the best available PHP formatter.
-/// Returns `None` if no formatter is installed or if the source was unchanged.
+/// Format `source` with the best available PHP formatter: an external tool
+/// when one is installed, otherwise the built-in lightweight fallback.
+/// Returns `None` if the source is already formatted.
 pub fn format_document(source: &str) -> Option<Vec<TextEdit>> {
-    whole_document_edit(source, run_formatter(source)?)
+    if let Some(formatted) = run_formatter(source) {
+        return whole_document_edit(source, formatted);
+    }
+    format_fallback::format_document(source)
 }
 
 fn whole_document_edit(source: &str, formatted: String) -> Option<Vec<TextEdit>> {
@@ -43,9 +54,12 @@ fn whole_document_edit(source: &str, formatted: String) -> Option<Vec<TextEdit>>
 }
 
 /// Format only the lines covered by `range`.  Extracts those lines, formats
-/// the snippet, then returns an edit targeting just that range.
+/// the snippet, then returns an edit targeting just that range. Falls back to
+/// the built-in formatter when no external tool is available.
 pub fn format_range(source: &str, range: Range) -> Option<Vec<TextEdit>> {
-    range_edit(source, range, run_formatter)
+    range_edit(source, range, run_formatter).or_else(|| {
+        format_fallback::format_range(source, range)
+    })
 }
 
 fn range_edit(
