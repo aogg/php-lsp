@@ -77,6 +77,8 @@ mod feature_item_resolve;
 mod feature_linked_editing;
 #[path = "editing/feature_member_model.rs"]
 mod feature_member_model;
+#[path = "editing/feature_mixin_ancestor_chain.rs"]
+mod feature_mixin_ancestor_chain;
 #[path = "editing/feature_navigation_docblock_methods.rs"]
 mod feature_navigation_docblock_methods;
 #[path = "editing/feature_references_docblock_methods.rs"]
