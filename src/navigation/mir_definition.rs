@@ -125,11 +125,25 @@ pub(crate) fn to_lsp_location(
     file: &str,
     range: mir_analyzer::Range,
 ) -> Option<Location> {
-    let target: Uri = file.parse().ok()?;
-    let source = docs
-        .get_doc_salsa(&target)
-        .map(|doc| doc.source().to_owned())
-        .unwrap_or_default();
+    // mir attributes built-in symbols to embedded stub sources under virtual
+    // workspace-relative paths (`stubs/redis/Redis.php`), which are not URIs;
+    // materialize those on demand into the user cache directory and point the
+    // client at the real file instead.
+    let (target, source) = match super::stub_materialize::stub_source(file) {
+        Some(stub) => {
+            let path = super::stub_materialize::materialize(file)?;
+            let target = Uri::from_file_path(path)?;
+            (target, stub.to_owned())
+        }
+        None => {
+            let target: Uri = file.parse().ok()?;
+            let source = docs
+                .get_doc_salsa(&target)
+                .map(|doc| doc.source().to_owned())
+                .unwrap_or_default();
+            (target, source)
+        }
+    };
     let mut range = mir_range_to_lsp(&source, range);
     if matches!(name, Name::Method { .. }) {
         range = declared_method_name_range(&source, range).unwrap_or(range);

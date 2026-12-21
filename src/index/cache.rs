@@ -388,9 +388,10 @@ fn last_used(dir: &Path, meta: Option<&WorkspaceMeta>) -> SystemTime {
 
 /// Schema marker: bumping `php-lsp`'s crate version invalidates every cached
 /// entry (a new release moves to a new directory; see `prune_stale_dirs` for
-/// cleanup of the old one). `vN` rotates the layout between releases.
-fn schema_version() -> &'static str {
-    concat!(env!("CARGO_PKG_VERSION"), "-v7")
+/// cleanup of the old one). The literal lives in `index::CACHE_SCHEMA_VERSION`
+/// so the stub materialization directory rotates with it in lockstep.
+pub(crate) fn schema_version() -> &'static str {
+    crate::index::CACHE_SCHEMA_VERSION
 }
 
 fn workspace_hash(root: &Path) -> String {

@@ -31,6 +31,8 @@ mod feature_references_imports;
 mod feature_relation_string;
 #[path = "navigation/feature_rename.rs"]
 mod feature_rename;
+#[path = "navigation/feature_stub_definition.rs"]
+mod feature_stub_definition;
 #[path = "navigation/feature_type_definition.rs"]
 mod feature_type_definition;
 #[path = "navigation/feature_type_hierarchy.rs"]

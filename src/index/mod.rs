@@ -12,6 +12,13 @@ pub(crate) mod use_imports;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod workspace_scan;
 
+/// Schema directory suffix shared by the index cache (`index::cache`) and the
+/// stub materialization directory (`navigation::stub_materialize`); `vN`
+/// rotates the on-disk layout between releases so stale entries never mix
+/// with new ones. Defined here — not in `cache` — because the stub shortcut
+/// also compiles for wasm, where the cache module is native-only.
+pub(crate) const CACHE_SCHEMA_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-v7");
+
 /// Platform cache directory: `$XDG_CACHE_HOME` or `$HOME/.cache` on Unix,
 /// `%LOCALAPPDATA%` on Windows. Deliberately doesn't depend on the `dirs`
 /// crate — keeps the footprint small and the behaviour predictable.
