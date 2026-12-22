@@ -17,7 +17,7 @@ pub(crate) mod workspace_scan;
 /// rotates the on-disk layout between releases so stale entries never mix
 /// with new ones. Defined here — not in `cache` — because the stub shortcut
 /// also compiles for wasm, where the cache module is native-only.
-pub(crate) const CACHE_SCHEMA_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-v7");
+pub(crate) const CACHE_SCHEMA_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-v8");
 
 /// Platform cache directory: `$XDG_CACHE_HOME` or `$HOME/.cache` on Unix,
 /// `%LOCALAPPDATA%` on Windows. Deliberately doesn't depend on the `dirs`
