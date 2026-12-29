@@ -197,30 +197,26 @@ mod tests {
     ///   path for `file:///C:/...`; a drive-less `file:///proj/...` fails it
     ///   and the map silently comes out empty.
     ///
-    /// The lookup side must mirror the map side component-for-component —
-    /// see [`lookup_path`] for the remaining half.
+    /// The lookup side must derive from the very same URI — see
+    /// [`snapshot_path`].
     fn file_uri(path: &str) -> Uri {
         Uri::from_str(&format!("file://{path}")).unwrap()
     }
 
-    /// Build the lookup `Path` for a snapshot path. On Windows the map side
-    /// derives its directory segments from the drive path `Uri::to_file_path`
-    /// returns for `file:///C:/...` (`C:\proj\...`, whose components are
-    /// `Prefix("C:")`, `RootDir("\")`, ...), and `path_segments` keeps that
-    /// `RootDir` because it only filters the `/` spelling. A `/C:/proj/...`
-    /// lookup parses to a plain `RootDir("/")` there, which IS filtered, so
-    /// the two segment lists can never line up. Feeding the drive form on
-    /// Windows (`C:/proj/...` — forward slashes parse fine on Windows)
-    /// reproduces the map side's exact component order, while unix keeps the
-    /// POSIX spelling `to_file_path` already returns unchanged.
-    #[cfg(windows)]
-    fn lookup_path(snapshot: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(&snapshot[1..]) // "/C:/proj/..." -> "C:/proj/..."
-    }
-
-    #[cfg(not(windows))]
-    fn lookup_path(snapshot: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(snapshot)
+    /// Derive the lookup `Path` from the same snapshot URI the fixture
+    /// registers, via `Uri::from_str(..).to_file_path()` — the identical
+    /// constructor [`PathNamespaceMap::from_workspace_index`] runs over the
+    /// index, so both sides stay component-for-component symmetric on every
+    /// OS: Windows yields the drive form (`C:\proj\...`), unix the literal
+    /// `/C:/proj/...` spelling. Hand-writing the lookup path instead drifts
+    /// apart on Windows, where the drive path's `RootDir` component spells
+    /// `\` and survives `path_segments`' `/`-only filter while a hand-written
+    /// `/C:/...` root does not.
+    fn snapshot_path(snapshot: &str) -> std::path::PathBuf {
+        file_uri(snapshot)
+            .to_file_path()
+            .expect("snapshot URI must resolve to a file path")
+            .into_owned()
     }
 
     fn wi_with(files: &[(&str, &str)]) -> WorkspaceIndexData {
@@ -245,19 +241,19 @@ mod tests {
         ]);
         let map = PathNamespaceMap::from_workspace_index(&wi);
         assert_eq!(
-            map.namespace_for_path(&lookup_path("/C:/proj/src/Model/Product.php")),
+            map.namespace_for_path(&snapshot_path("/C:/proj/src/Model/Product.php")),
             Some("App\\Model".to_string())
         );
         assert_eq!(
-            map.namespace_for_path(&lookup_path("/C:/proj/src/Alpha.php")),
+            map.namespace_for_path(&snapshot_path("/C:/proj/src/Alpha.php")),
             Some("App".to_string())
         );
         assert_eq!(
-            map.fqn_for_new_path(&lookup_path("/C:/proj/src/Model/Product.php")),
+            map.fqn_for_new_path(&snapshot_path("/C:/proj/src/Model/Product.php")),
             Some("App\\Model\\Product".to_string())
         );
         assert_eq!(
-            map.namespace_for_path(&lookup_path("/C:/proj/scripts/bootstrap.php")),
+            map.namespace_for_path(&snapshot_path("/C:/proj/scripts/bootstrap.php")),
             None
         );
     }
@@ -270,7 +266,7 @@ mod tests {
         )]);
         let map = PathNamespaceMap::from_workspace_index(&wi);
         assert_eq!(
-            map.namespace_for_path(&lookup_path(
+            map.namespace_for_path(&snapshot_path(
                 "/C:/proj/application/admin/controller/NewController.php"
             )),
             Some("app\\admin\\controller".to_string())
@@ -282,11 +278,11 @@ mod tests {
         let wi = wi_with(&[("/C:/proj/lib/Base.php", "<?php\nclass Base {}\n")]);
         let map = PathNamespaceMap::from_workspace_index(&wi);
         assert_eq!(
-            map.namespace_for_path(&lookup_path("/C:/proj/lib/User.php")),
+            map.namespace_for_path(&snapshot_path("/C:/proj/lib/User.php")),
             Some(String::new())
         );
         assert_eq!(
-            map.fqn_for_new_path(&lookup_path("/C:/proj/lib/User.php")),
+            map.fqn_for_new_path(&snapshot_path("/C:/proj/lib/User.php")),
             Some("User".to_string())
         );
     }
