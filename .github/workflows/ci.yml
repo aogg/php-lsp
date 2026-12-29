@@ -19,6 +19,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
+      # Diagnose all three OS legs independently: a red leg must not cancel the others,
+      # otherwise the failing-test lists from the surviving legs are never reported.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
@@ -40,7 +43,76 @@ jobs:
 
       - name: Run tests
         timeout-minutes: 20
-        run: cargo test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --no-fail-fast 2>&1 | tee test-output.log
+
+      # Diagnostic infrastructure: parse the failing test names out of the teed cargo log and
+      # report them through GitHub annotations (readable via the anonymous check-runs API) and
+      # $GITHUB_STEP_SUMMARY. Kept permanently so future regressions are diagnosable without
+      # authenticated log access. Batches names to stay within the annotation limits
+      # (~10 error annotations per step, ~4KB per annotation).
+      - name: Collect failed tests (annotations)
+        if: failure()
+        shell: bash
+        run: |
+          log_file="test-output.log"
+          os="${{ matrix.os }}"
+          if [ ! -f "$log_file" ]; then
+            echo "::error title=failed tests ($os)::test log not found; see the raw log of the Run tests step"
+            exit 0
+          fi
+          awk '
+            BEGIN { esc = sprintf("%c", 27) }
+            {
+              gsub(esc "\\[[0-9;]*m", "")
+              gsub(/\r/, "")
+            }
+            /^failures:[[:space:]]*$/ { in_fail = 1; next }
+            /^test result:/          { in_fail = 0; next }
+            in_fail && /^[[:space:]]+[^[:space:]]/ {
+              line = $0
+              sub(/^[[:space:]]+/, "", line)
+              if (line ~ /^([A-Za-z0-9_]+::)+[A-Za-z0-9_]+$/ || line ~ /\(line [0-9]+\)$/) {
+                print line
+              }
+            }
+          ' "$log_file" | sort -u > failed-tests.txt
+
+          if [ ! -s failed-tests.txt ]; then
+            echo "::error title=failed tests ($os)::no failing test names parsed from the log; see the raw log of the Run tests step"
+            exit 0
+          fi
+
+          echo "parsed $(wc -l < failed-tests.txt) distinct failing test name(s)"
+          {
+            echo "## Failed tests ($os)"
+            echo ""
+            echo '```'
+            cat failed-tests.txt
+            echo '```'
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          batch=""
+          count=0
+          while IFS= read -r name; do
+            if [ -n "$batch" ]; then
+              batch="$batch, $name"
+            else
+              batch="$name"
+            fi
+            count=$((count + 1))
+            if [ "$count" -ge 60 ] || [ "${#batch}" -ge 3300 ]; then
+              echo "::error title=failed tests ($os)::$batch"
+              batch=""
+              count=0
+            fi
+          done < failed-tests.txt
+          if [ -n "$batch" ]; then
+            echo "::error title=failed tests ($os)::$batch"
+          fi
 
   install:
     name: cargo install (unlocked)
