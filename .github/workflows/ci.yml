@@ -63,6 +63,34 @@ jobs:
             echo "::error title=failed tests ($os)::test log not found; see the raw log of the Run tests step"
             exit 0
           fi
+
+          # Panic context: the `panicked at src/...:line:` lines and assertion
+          # left/right values that sit above the bare failing-test name list,
+          # so OS-only failures are diagnosable without authenticated log
+          # access. Newlines become %0A to stay inside a single annotation.
+          awk '
+            BEGIN { esc = sprintf("%c", 27) }
+            {
+              gsub(esc "\\[[0-9;]*m", "")
+              gsub(/\r/, "")
+            }
+            /panicked at / { grab = 6 }
+            grab > 0 { print; grab-- }
+          ' "$log_file" | head -c 12000 > panic-context.txt
+
+          if [ -s panic-context.txt ]; then
+            {
+              echo "## Panic context ($os)"
+              echo ""
+              echo '```'
+              cat panic-context.txt
+              echo '```'
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+            ctx=$(awk '{printf "%s%0A", $0}' panic-context.txt)
+            echo "::error title=panic context ($os)::${ctx:0:3000}"
+          fi
+
           awk '
             BEGIN { esc = sprintf("%c", 27) }
             {
