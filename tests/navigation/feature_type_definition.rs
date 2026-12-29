@@ -207,19 +207,47 @@ function process(string $x$0): void {}
     expect!["<none>"].assert_eq(&out);
 }
 
-/// stdClass is a built-in class and should be resolvable.
+/// stdClass is a built-in class: under the official mir-analyzer 0.102.0 its
+/// declaration lives in the embedded `Core` stub (`stubs/Core/Core_c.php`,
+/// 1-based line 13), which the handler materializes into the user cache
+/// directory on demand — the returned URI is therefore a machine-dependent
+/// absolute path that no portable snapshot can pin. Assert the stable parts
+/// of the official behaviour instead: the request resolves, points into the
+/// materialized Core stub, at the class's line. (The fork-era expectation
+/// `<none>` no longer holds: official mir resolves built-in classes.)
 #[tokio::test]
 async fn type_definition_stdclass_builtin() {
     let mut s = TestServer::new().await;
-    let out = s
-        .check_type_definition(
+    let opened = s
+        .open_fixture(
             r#"<?php
 function object_param(stdClass $obj$0): void {}
 "#,
         )
         .await;
-    // stdClass is a built-in class; type definition returns None (not in workspace)
-    expect!["<none>"].assert_eq(&out);
+    let c = opened.cursor().clone();
+    let resp = s.type_definition(&c.path, c.line, c.character).await;
+    let locs = resp["result"].as_array().cloned().unwrap_or_else(|| {
+        if resp["result"].is_null() {
+            Vec::new()
+        } else {
+            vec![resp["result"].clone()]
+        }
+    });
+    assert!(
+        !locs.is_empty(),
+        "stdclass type definition must resolve under official mir (fork-era expectation was <none>): {resp}"
+    );
+    let uri = locs[0]["uri"].as_str().unwrap_or_default();
+    assert!(
+        uri.ends_with("stubs/Core/Core_c.php"),
+        "stdClass must jump into the materialized Core stub, got uri: {uri}"
+    );
+    assert_eq!(
+        locs[0]["range"]["start"]["line"].as_u64(),
+        Some(12),
+        "stdClass is declared on 1-based line 13 of Core_c.php, got: {resp}"
+    );
 }
 
 // ── Array and Collection Types ────────────────────────────────────────
