@@ -3039,6 +3039,7 @@ impl DocumentStore {
             .collect()
     }
 
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn definition_location(
         &self,
         name: &mir_analyzer::Name,

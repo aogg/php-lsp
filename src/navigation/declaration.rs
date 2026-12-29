@@ -434,11 +434,11 @@ pub(crate) fn doc_method_tag_range(
                             rest.starts_with(':') || rest.starts_with('|') || rest.starts_with('&')
                         })
                 });
-                if paren_is_type {
-                    if let Some(close) = close {
-                        search_from = close + 1;
-                        continue;
-                    }
+                if paren_is_type
+                    && let Some(close) = close
+                {
+                    search_from = close + 1;
+                    continue;
                 }
                 if valid_ident {
                     let ident = &prefix[ident_start..ident_end];

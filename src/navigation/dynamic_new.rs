@@ -14,6 +14,9 @@
 //! usual invalidation: the doc is re-parsed on every edit and the candidates
 //! are recomputed per request over that fresh tree.
 
+// Reached only through the server, which is not built for wasm.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 use std::ops::ControlFlow;
 
 use php_ast::visitor::{Visitor, walk_expr};

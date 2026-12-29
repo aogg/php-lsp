@@ -333,4 +333,3 @@ function run(Order $input): void {
         **@return** `static()`"#]]
     .assert_eq(&render_hover(&hover));
 }
-

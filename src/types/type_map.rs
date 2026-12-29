@@ -870,7 +870,8 @@ mod tests {
 
     #[test]
     fn mixin_classes_of_carries_target_and_alias() {
-        let src = "<?php\nclass Mx {}\n/**\n * @mixin Mx Alias\n * @mixin Plain\n */\nclass Host {}";
+        let src =
+            "<?php\nclass Mx {}\n/**\n * @mixin Mx Alias\n * @mixin Plain\n */\nclass Host {}";
         let doc = ParsedDoc::parse(src.to_string());
         let mixins = mixin_classes_of(&doc, "Host");
         assert_eq!(mixins.len(), 2);

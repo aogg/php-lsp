@@ -57,10 +57,10 @@ mod feature_completion;
 mod feature_cursor_helpers;
 #[path = "editing/feature_document_link.rs"]
 mod feature_document_link;
-#[path = "editing/feature_foreach_element.rs"]
-mod feature_foreach_element;
 #[path = "editing/feature_folding.rs"]
 mod feature_folding;
+#[path = "editing/feature_foreach_element.rs"]
+mod feature_foreach_element;
 #[path = "editing/feature_formatting.rs"]
 mod feature_formatting;
 #[path = "editing/feature_hover_advanced.rs"]

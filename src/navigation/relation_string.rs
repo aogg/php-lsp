@@ -37,6 +37,9 @@
 //! the same-named-method existence gate, so it works identically in any
 //! workspace.
 
+// Reached only through the server, which is not built for wasm.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 use std::ops::ControlFlow;
 use std::sync::Arc;
 

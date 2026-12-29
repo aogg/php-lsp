@@ -114,7 +114,9 @@ fn resolve_class_name(name: &str, namespace: Option<&str>, imports: &[(String, S
 }
 
 fn namespace_prefix(ns: &str) -> String {
-    ns.trim_start_matches('\\').trim_end_matches('\\').to_ascii_lowercase()
+    ns.trim_start_matches('\\')
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 fn strip_leading_backslash(s: &str) -> String {
@@ -171,19 +173,20 @@ fn find_calls(source: &str) -> Vec<usize> {
                 i += 5;
                 prev_significant = None;
             }
-            b'c'
-                if source[i..].starts_with(CALL_NAME)
-                    && !bytes.get(i + CALL_NAME.len()).is_some_and(|&b| is_word_char(b))
-                    && prev_significant.is_none_or(|p| {
-                        if p == b'\\' {
-                            // `\` directly after an identifier is a namespace
-                            // separator (`Foo\class_alias`); after anything
-                            // else it's the global `\class_alias` call.
-                            !(i >= 2 && is_word_char(bytes[i - 2]))
-                        } else {
-                            !(is_word_char(p) || p == b'$' || p == b'>' || p == b':')
-                        }
-                    }) =>
+            b'c' if source[i..].starts_with(CALL_NAME)
+                && !bytes
+                    .get(i + CALL_NAME.len())
+                    .is_some_and(|&b| is_word_char(b))
+                && prev_significant.is_none_or(|p| {
+                    if p == b'\\' {
+                        // `\` directly after an identifier is a namespace
+                        // separator (`Foo\class_alias`); after anything
+                        // else it's the global `\class_alias` call.
+                        !(i >= 2 && is_word_char(bytes[i - 2]))
+                    } else {
+                        !(is_word_char(p) || p == b'$' || p == b'>' || p == b':')
+                    }
+                }) =>
             {
                 calls.push(i);
                 prev_significant = Some(b'l');
@@ -303,7 +306,8 @@ impl<'a> ArgParser<'a> {
             b if is_word_start(*b) || *b == b'\\' => {
                 let name = self.qualified_name()?;
                 self.skip_ws_comments();
-                if self.bytes.get(self.i) == Some(&b':') && self.bytes.get(self.i + 1) == Some(&b':')
+                if self.bytes.get(self.i) == Some(&b':')
+                    && self.bytes.get(self.i + 1) == Some(&b':')
                 {
                     self.i += 2;
                     self.skip_ws_comments();
@@ -357,14 +361,18 @@ impl<'a> ArgParser<'a> {
     }
 
     /// The raw text between the quotes of the literal opening at the cursor.
-    fn quoted_content(&mut self, quote: u8) -> Option<String> {        let start = self.i + 1;
+    fn quoted_content(&mut self, quote: u8) -> Option<String> {
+        let start = self.i + 1;
         let mut j = start;
         while j < self.bytes.len() {
             match self.bytes[j] {
                 b'\\' => j += 2,
                 b if b == quote => {
                     self.i = j + 1;
-                    return self.src.get(start..j.min(self.src.len())).map(str::to_string);
+                    return self
+                        .src
+                        .get(start..j.min(self.src.len()))
+                        .map(str::to_string);
                 }
                 _ => j += 1,
             }
@@ -539,9 +547,8 @@ mod tests {
     #[test]
     fn double_quoted_escapes_decode_like_php() {
         // `\\` is an escape (single backslash), a bare `\R` is not (kept verbatim).
-        let got = edges(
-            "<?php\nclass_alias(\"App\\\\Real\", 'a');\nclass_alias(\"App\\Real2\", 'b');\n",
-        );
+        let got =
+            edges("<?php\nclass_alias(\"App\\\\Real\", 'a');\nclass_alias(\"App\\Real2\", 'b');\n");
         assert_eq!(got[0].original.as_ref(), "App\\Real");
         assert_eq!(got[1].original.as_ref(), "App\\Real2");
     }
@@ -570,8 +577,8 @@ mod tests {
             "file:///t.php",
             "<?php\nclass_alias('B', 'edge_one');\nclass X {}\n",
         );
-        assert!(!crate::index::file_index::SameDeclarations::same_declarations(
-            &before, &retargeted
-        ));
+        assert!(
+            !crate::index::file_index::SameDeclarations::same_declarations(&before, &retargeted)
+        );
     }
 }

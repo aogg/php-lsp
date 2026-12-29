@@ -20,6 +20,9 @@
 //! `use` import lines need no channel here — mir records them under separate
 //! `use:` postings and `indexed_rename` already rewrites them.
 
+// Reached only through the server, which is not built for wasm.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 

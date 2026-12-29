@@ -36,6 +36,9 @@
 //!   gate, and a call-site token after `::` is already allowed by
 //!   `crate::lang::is_unresolvable_bareword_at`.
 
+// Reached only through the server, which is not built for wasm.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 use php_lexer::{Lexer, TokenKind};
 use tower_lsp_server::ls_types::{Position, Range};
 
@@ -442,10 +445,7 @@ pub(crate) fn scan_static_call_sites_for_owners(
                 // `namespace X;` / `namespace X {` — track the file namespace
                 // (braced form is scoped until its closing brace).
                 let mut segments: Vec<&str> = Vec::new();
-                loop {
-                    let Some((k, t, _)) = next_non_comment(&mut lexer) else {
-                        break;
-                    };
+                while let Some((k, t, _)) = next_non_comment(&mut lexer) {
                     match k {
                         TokenKind::Semicolon => {
                             if !segments.is_empty() {
@@ -508,8 +508,8 @@ fn reset_run(run: &mut Vec<&str>, run_abs: &mut bool, pending_abs: &mut bool, co
 /// Next non-comment token: `(kind, text, span)`. The lexer yields comments
 /// as tokens; every raw token-stream scanner in this crate skips them the
 /// same way (`use_imports`' `Tokens` wrapper is the precedent).
-fn next_non_comment<'a, 'src>(
-    lexer: &'a mut Lexer<'src>,
+fn next_non_comment<'src>(
+    lexer: &mut Lexer<'src>,
 ) -> Option<(TokenKind, &'src str, php_ast::Span)> {
     loop {
         let token = lexer.next_token();

@@ -1,5 +1,6 @@
-// Reached only through the server, which is not built for wasm.
-#![cfg_attr(target_family = "wasm", allow(dead_code))]
+// The PSR-4 half is reached only through composer-backed server paths that
+// the fork's project-index resolution replaced, so part of this module is
+// dead on every target.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -643,7 +644,9 @@ return array(
 
         let m = Psr4Map::load(root);
         assert!(
-            m.resolve("think\\App").unwrap().ends_with("thinkphp/library/think/App.php"),
+            m.resolve("think\\App")
+                .unwrap()
+                .ends_with("thinkphp/library/think/App.php"),
             "generated autoload_psr4.php must be the fallback for vendor-external frameworks"
         );
         assert!(m.resolve("think\\Missing").is_none());
@@ -683,7 +686,10 @@ return array(
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write(&root.join("legacy/Old.php"), "<?php class Old {}");
-        write(&root.join("helpers/think_helper.php"), "<?php function think_helper() {}");
+        write(
+            &root.join("helpers/think_helper.php"),
+            "<?php function think_helper() {}",
+        );
         write(&root.join("composer.json"), r#"{"name": "acme/app"}"#);
         write(
             &root.join("vendor/composer/autoload_classmap.php"),
@@ -706,7 +712,9 @@ return array(
 
         let m = Psr4Map::load(root);
         assert!(
-            m.resolve("Legacy\\Old").unwrap().ends_with("legacy/Old.php"),
+            m.resolve("Legacy\\Old")
+                .unwrap()
+                .ends_with("legacy/Old.php"),
             "generated classmap must be a fallback hit"
         );
         assert!(

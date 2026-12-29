@@ -23,8 +23,10 @@
 //! Everything here is best-effort by design — a missing or half-understood
 //! generated file contributes no candidates instead of failing the lookup,
 //! and a candidate only ever resolves to a file that exists on disk.
+// Fallback composer-generated autoload data; the fork's project-index
+// resolution replaced its callers, so nothing in the lib reaches it today
+// on any target.
 #![allow(dead_code)]
-#![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 
@@ -75,7 +77,10 @@ impl ComposerGenerated {
         // PSR-4 prefixes from the two generated maps. Entries are merged so a
         // prefix spelled in either file gains both files' candidate dirs.
         for (text, marker) in [
-            (read_generated(&composer_dir.join("autoload_psr4.php")), "return"),
+            (
+                read_generated(&composer_dir.join("autoload_psr4.php")),
+                "return",
+            ),
             (
                 read_generated(&composer_dir.join("autoload_static.php")),
                 "public static $prefixDirsPsr4",
@@ -116,7 +121,10 @@ impl ComposerGenerated {
 
         // The `autoload.files` require list (bare expressions, no keys).
         for (text, marker) in [
-            (read_generated(&composer_dir.join("autoload_files.php")), "return"),
+            (
+                read_generated(&composer_dir.join("autoload_files.php")),
+                "return",
+            ),
             (
                 read_generated(&composer_dir.join("autoload_static.php")),
                 "public static $files",
@@ -254,9 +262,7 @@ fn psr4_candidates(prefix: &str, dirs: &[PathBuf], fqn: &str) -> Option<PathBuf>
         return None;
     }
     let rel = format!("{class_path}.php");
-    dirs.iter()
-        .map(|dir| dir.join(&rel))
-        .find(|p| p.is_file())
+    dirs.iter().map(|dir| dir.join(&rel)).find(|p| p.is_file())
 }
 
 /// Exact-FQN lookup in the generated classmaps. PHP class names are
@@ -345,8 +351,8 @@ fn is_absolute_like(s: &str) -> bool {
 fn normalize(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     let bytes = text.as_bytes();
-    let (prefix, body) = if text.starts_with('/') {
-        ("/".to_string(), &text[1..])
+    let (prefix, body) = if let Some(stripped) = text.strip_prefix('/') {
+        ("/".to_string(), stripped)
     } else if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         // "C:\x\y" or "C:/x/y" — keep the drive plus its leading separator.
         let rest = &text[2..];
@@ -452,13 +458,15 @@ fn array_body_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
     let start = text.find(marker)? + marker.len();
     let trimmed = text[start..].trim_start();
     // `return array(...)` vs `public static $x = array(...)` — skip the `=`.
-    let trimmed = trimmed.strip_prefix('=').map(str::trim_start).unwrap_or(trimmed);
+    let trimmed = trimmed
+        .strip_prefix('=')
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
     let (body, closer) = if let Some(inner) = trimmed.strip_prefix('[') {
         (inner, ']')
-    } else if let Some(after_kw) = trimmed.strip_prefix("array") {
-        (after_kw.trim_start().strip_prefix('(')?, ')')
     } else {
-        return None;
+        let after_kw = trimmed.strip_prefix("array")?;
+        (after_kw.trim_start().strip_prefix('(')?, ')')
     };
     // Scan to the matching closer, string-aware.
     let mut depth = 1usize;
@@ -621,11 +629,7 @@ fn lex_ident(chars: &mut CharStream<'_>) -> Option<String> {
             break;
         }
     }
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
 /// Parses the array literal `marker` introduces in a Composer-generated file

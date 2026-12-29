@@ -7,6 +7,9 @@
 //! explicitly covers class-body trait `use` clauses (which mir's `name_at`
 //! does not report as symbols).
 
+// Reached only through the server, which is not built for wasm.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
 use crate::db::workspace_index::WorkspaceIndexData;

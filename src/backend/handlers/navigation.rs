@@ -1380,21 +1380,19 @@ impl Backend {
             .doc_methods
             .iter()
             .any(|m| m.name.eq_ignore_ascii_case(method));
-        if in_index
+        if (in_index
             || self.docs.get_doc_salsa(uri).is_some_and(|doc| {
                 crate::text::contains_ascii_case_insensitive(doc.source(), "@method")
-            })
+            }))
+            && let Some(doc) = self.docs.get_doc_salsa(uri)
+            && let Some(range) = crate::navigation::docblock_method_refs::class_doc_method_range(
+                &doc,
+                &declaring_fqn,
+                method,
+                None,
+            )
         {
-            if let Some(doc) = self.docs.get_doc_salsa(uri)
-                && let Some(range) = crate::navigation::docblock_method_refs::class_doc_method_range(
-                    &doc,
-                    &declaring_fqn,
-                    method,
-                    None,
-                )
-            {
-                return Some((uri.clone(), range, declaring_fqn));
-            }
+            return Some((uri.clone(), range, declaring_fqn));
         }
         if let Some(parent) = cls.parent.as_deref()
             && let Some(found) = self.find_doc_method_decl_in_class(wi, parent, method, seen)

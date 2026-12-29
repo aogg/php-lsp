@@ -136,7 +136,7 @@ fn next_non_comment(lexer: &mut Lexer<'_>) -> Option<Token> {
     }
 }
 
-fn token_text<'a>(source: &'a str, token: Token) -> &'a str {
+fn token_text(source: &str, token: Token) -> &str {
     source
         .get(token.span.start as usize..token.span.end as usize)
         .unwrap_or("")
@@ -279,7 +279,7 @@ pub(crate) fn declared_class_fqns(source: &str) -> Vec<String> {
         prev_kind = Some(kind);
     }
 
-    out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.to_ascii_lowercase());
     out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     out
 }

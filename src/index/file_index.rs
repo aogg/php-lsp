@@ -272,7 +272,7 @@ impl SameDeclarations for FileIndex {
         } = self;
         *namespace == other.namespace
             && functions.same_declarations(&other.functions)
-            && same_declarations_unordered(&classes, &other.classes, |c| c.fqn.to_string())
+            && same_declarations_unordered(classes, &other.classes, |c| c.fqn.to_string())
             && *constants == other.constants
             && alias_edges_unchanged(class_alias_aliases, &other.class_alias_aliases)
             && imports_unchanged(imports, &other.imports)
@@ -875,7 +875,7 @@ fn push_trait_uses(
         let end = text.offset(loc.line_end, loc.col_end).max(start);
         let (start_line, start_char) = text.position(start);
         let (end_line, end_char) = text.position(end);
-        let raw = text.src.get(start as usize..end as usize).unwrap_or("");
+        let raw = text.src.get(start..end).unwrap_or("");
         out.push(TraitUseDef {
             trait_fqn: fqn.trim_start_matches('\\').into(),
             name: raw.into(),

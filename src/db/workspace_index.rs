@@ -117,14 +117,16 @@ pub(crate) fn build_maps(files: &[(Uri, Arc<FileIndex>)]) -> Vec<(Box<str>, Clas
     classes_by_lowercase_name
 }
 
-/// Build the exact-FQN maps (classes, functions, constants) once per revision.
-fn build_fqn_maps(
-    files: &[(Uri, Arc<FileIndex>)],
-) -> (
+/// Exact-FQN maps built once per revision: classes, functions, and constants
+/// (`(file, item)` handle pairs).
+type FqnMaps = (
     HashMap<Box<str>, ClassRef>,
     HashMap<Box<str>, FunctionRef>,
     HashMap<Box<str>, (u32, u32)>,
-) {
+);
+
+/// Build the exact-FQN maps (classes, functions, constants) once per revision.
+fn build_fqn_maps(files: &[(Uri, Arc<FileIndex>)]) -> FqnMaps {
     let mut classes: HashMap<Box<str>, ClassRef> = HashMap::new();
     let mut functions: HashMap<Box<str>, FunctionRef> = HashMap::new();
     let mut constants: HashMap<Box<str>, (u32, u32)> = HashMap::new();

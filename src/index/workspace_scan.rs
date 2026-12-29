@@ -123,7 +123,7 @@ pub(crate) fn scan_policy_signature(
 fn is_metadata_path(rel_path: &str) -> bool {
     rel_path
         .split('/')
-        .any(|seg| SKIPPED_METADATA_DIRS.iter().any(|meta| *meta == seg))
+        .any(|seg| SKIPPED_METADATA_DIRS.contains(&seg))
 }
 
 /// Phase 1 — directory traversal: parallel via rayon in the blocking pool.

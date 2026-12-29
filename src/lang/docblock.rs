@@ -266,9 +266,7 @@ impl Docblock {
         }
         for m in &self.mixins {
             match &m.alias {
-                Some(alias) => {
-                    out.push_str(&format!("**@mixin** `{}` as `{}`\n", m.target, alias))
-                }
+                Some(alias) => out.push_str(&format!("**@mixin** `{}` as `{}`\n", m.target, alias)),
                 None => out.push_str(&format!("**@mixin** `{}`\n", m.display_name())),
             }
         }
