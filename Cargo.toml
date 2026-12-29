@@ -184,14 +184,3 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.salsa-macro-rules]
 opt-level = 2
-
-# 本地 fork 补丁：@mixin 沿祖先链查找（阶段一）。上游 monorepo 是 workspace，
-# 五个 mir-* 成员互相以 path 依赖，必须整组一起 patch 才能保持同一份源
-#（否则 mir-types 等会出现 registry/path 双源、类型不一致）。回滚 = 删除本段
-# + `cargo update -p mir-analyzer`（或还原 Cargo.lock）即可回到官方 0.102.0。
-[patch.crates-io]
-mir-analyzer = { path = "/app/cache/ai/my/github/mir-analyzer/crates/mir-analyzer" }
-mir-codebase = { path = "/app/cache/ai/my/github/mir-analyzer/crates/mir-codebase" }
-mir-issues = { path = "/app/cache/ai/my/github/mir-analyzer/crates/mir-issues" }
-mir-plugin = { path = "/app/cache/ai/my/github/mir-analyzer/crates/mir-plugin" }
-mir-types = { path = "/app/cache/ai/my/github/mir-analyzer/crates/mir-types" }

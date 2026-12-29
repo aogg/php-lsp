@@ -950,6 +950,8 @@ dependencies = [
 [[package]]
 name = "mir-analyzer"
 version = "0.102.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1445bb14614051575a27ce83b559356f1534ca74356cee6cd18fd827819fcc5e"
 dependencies = [
  "aho-corasick",
  "bincode",
@@ -981,6 +983,8 @@ dependencies = [
 [[package]]
 name = "mir-codebase"
 version = "0.102.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0065ba03938e1e2e5e977df3e4009bc016ac4b3a4077fddd157ff037954ea7b"
 dependencies = [
  "dashmap",
  "indexmap",
@@ -992,6 +996,8 @@ dependencies = [
 [[package]]
 name = "mir-issues"
 version = "0.102.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a688ed89480b2be4a0e3e995ce5067d27a588b7131fe899a0e0d38869a5cecd"
 dependencies = [
  "mir-types",
  "serde",
@@ -1000,6 +1006,8 @@ dependencies = [
 [[package]]
 name = "mir-plugin"
 version = "0.102.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07fb6bcd01cb1cc1ad2855488ea0719db661b3f31d2fdcaea98ef20dee741dfa"
 dependencies = [
  "mir-issues",
  "mir-types",
@@ -1012,6 +1020,8 @@ dependencies = [
 [[package]]
 name = "mir-types"
 version = "0.102.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ea8f3f28338659d92591c64b02c892931a19c3de8f3b2d719782f7d33ab4f7a"
 dependencies = [
  "dashmap",
  "indexmap",
