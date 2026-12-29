@@ -2246,6 +2246,7 @@ fn resolve_parent_construct_class(
 
 #[cfg(test)]
 mod alias_edge_tests {
+    use std::str::FromStr;
     use std::sync::Arc;
 
     use tower_lsp_server::ls_types::Uri;
@@ -2266,13 +2267,20 @@ mod alias_edge_tests {
     fn explicit_declarations_and_edges_coexist_in_one_snapshot() {
         let declaring = "<?php\nclass Alias {}\n";
         let aliasing = "<?php\nclass_alias('Vendor\\Real', 'Alias');\n";
+        // Parse the `file:` wire form directly instead of going through
+        // `Uri::from_file_path`: that constructor canonicalizes any path it
+        // does not see as OS-absolute, and on Windows a drive-less `/w/...`
+        // path is not absolute (no drive letter) and exists nowhere, so it
+        // returns `None`. `Uri::from_str` is pure parsing and yields the same
+        // `file:///w/...` string on every platform, keeping the synthetic
+        // snapshot identical across OSes.
         let files = vec![
             (
-                Uri::from_file_path("/w/declaring.php").unwrap(),
+                Uri::from_str("file:///w/declaring.php").unwrap(),
                 Arc::new(FileIndex::from_source("file:///w/declaring.php", declaring)),
             ),
             (
-                Uri::from_file_path("/w/aliasing.php").unwrap(),
+                Uri::from_str("file:///w/aliasing.php").unwrap(),
                 Arc::new(FileIndex::from_source("file:///w/aliasing.php", aliasing)),
             ),
         ];

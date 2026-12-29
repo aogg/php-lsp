@@ -178,20 +178,27 @@ pub(crate) fn class_fqns_in_uri(wi: &WorkspaceIndexData, uri: &str) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
     use std::sync::Arc;
     use tower_lsp_server::ls_types::Uri;
 
     use crate::index::file_index::FileIndex;
 
+    /// Build a `file:` URI from a POSIX-style path **without touching the
+    /// filesystem**. `Uri::from_file_path` canonicalizes any path it does not
+    /// see as OS-absolute, and on Windows a drive-less `/proj/...` test path
+    /// is *not* absolute (no drive letter) and exists nowhere, so construction
+    /// returns `None`. Parsing the wire form directly yields the
+    /// byte-identical `file:///proj/...` string `from_file_path` produces on
+    /// unix, so every platform exercises the same index contents.
+    fn file_uri(path: &str) -> Uri {
+        Uri::from_str(&format!("file://{path}")).unwrap()
+    }
+
     fn wi_with(files: &[(&str, &str)]) -> WorkspaceIndexData {
         let entries = files
             .iter()
-            .map(|(path, src)| {
-                (
-                    Uri::from_file_path(path).unwrap(),
-                    Arc::new(FileIndex::from_source(path, src)),
-                )
-            })
+            .map(|(path, src)| (file_uri(path), Arc::new(FileIndex::from_source(path, src))))
             .collect();
         WorkspaceIndexData::from_files(entries)
     }
