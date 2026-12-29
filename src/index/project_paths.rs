@@ -184,13 +184,21 @@ mod tests {
 
     use crate::index::file_index::FileIndex;
 
-    /// Build a `file:` URI from a POSIX-style path **without touching the
-    /// filesystem**. `Uri::from_file_path` canonicalizes any path it does not
-    /// see as OS-absolute, and on Windows a drive-less `/proj/...` test path
-    /// is *not* absolute (no drive letter) and exists nowhere, so construction
-    /// returns `None`. Parsing the wire form directly yields the
-    /// byte-identical `file:///proj/...` string `from_file_path` produces on
-    /// unix, so every platform exercises the same index contents.
+    /// Build a `file:` URI from a synthetic POSIX-style snapshot path
+    /// **without touching the filesystem**. Wire-form parsing plus the
+    /// `/C:/` snapshot prefix dodge two Windows portability traps:
+    /// - Construction parses the `file:` string directly instead of going
+    ///   through `Uri::from_file_path`: that constructor canonicalizes any
+    ///   path it does not see as OS-absolute, and on Windows a drive-less
+    ///   `/proj/...` path is *not* absolute (no drive letter) and exists
+    ///   nowhere, so it returns `None` before any assertion runs.
+    /// - `PathNamespaceMap::from_workspace_index` derives directories via
+    ///   `Uri::to_file_path`, which on Windows only yields a usable drive
+    ///   path for `file:///C:/...` (it strips the leading slash); a
+    ///   drive-less `file:///proj/...` fails it and the map silently comes
+    ///   out empty. `path_segments` drops the root component on every OS, so
+    ///   the segment lists — and the mapping under test — stay identical on
+    ///   unix, macOS and Windows.
     fn file_uri(path: &str) -> Uri {
         Uri::from_str(&format!("file://{path}")).unwrap()
     }
@@ -207,29 +215,29 @@ mod tests {
     fn maps_src_model_to_app_namespace_from_declarations() {
         let wi = wi_with(&[
             (
-                "/proj/src/Model/User.php",
+                "/C:/proj/src/Model/User.php",
                 "<?php\nnamespace App\\Model;\nclass User {}\n",
             ),
             (
-                "/proj/src/Service/Registry.php",
+                "/C:/proj/src/Service/Registry.php",
                 "<?php\nnamespace App\\Service;\nclass Registry {}\n",
             ),
         ]);
         let map = PathNamespaceMap::from_workspace_index(&wi);
         assert_eq!(
-            map.namespace_for_path(Path::new("/proj/src/Model/Product.php")),
+            map.namespace_for_path(Path::new("/C:/proj/src/Model/Product.php")),
             Some("App\\Model".to_string())
         );
         assert_eq!(
-            map.namespace_for_path(Path::new("/proj/src/Alpha.php")),
+            map.namespace_for_path(Path::new("/C:/proj/src/Alpha.php")),
             Some("App".to_string())
         );
         assert_eq!(
-            map.fqn_for_new_path(Path::new("/proj/src/Model/Product.php")),
+            map.fqn_for_new_path(Path::new("/C:/proj/src/Model/Product.php")),
             Some("App\\Model\\Product".to_string())
         );
         assert_eq!(
-            map.namespace_for_path(Path::new("/proj/scripts/bootstrap.php")),
+            map.namespace_for_path(Path::new("/C:/proj/scripts/bootstrap.php")),
             None
         );
     }
@@ -237,13 +245,13 @@ mod tests {
     #[test]
     fn maps_framework_style_directory_prefix() {
         let wi = wi_with(&[(
-            "/proj/application/common/controller/Backend.php",
+            "/C:/proj/application/common/controller/Backend.php",
             "<?php\nnamespace app\\common\\controller;\nclass Backend {}\n",
         )]);
         let map = PathNamespaceMap::from_workspace_index(&wi);
         assert_eq!(
             map.namespace_for_path(Path::new(
-                "/proj/application/admin/controller/NewController.php"
+                "/C:/proj/application/admin/controller/NewController.php"
             )),
             Some("app\\admin\\controller".to_string())
         );
@@ -251,14 +259,14 @@ mod tests {
 
     #[test]
     fn global_namespace_directory_maps_to_empty_namespace() {
-        let wi = wi_with(&[("/proj/lib/Base.php", "<?php\nclass Base {}\n")]);
+        let wi = wi_with(&[("/C:/proj/lib/Base.php", "<?php\nclass Base {}\n")]);
         let map = PathNamespaceMap::from_workspace_index(&wi);
         assert_eq!(
-            map.namespace_for_path(Path::new("/proj/lib/User.php")),
+            map.namespace_for_path(Path::new("/C:/proj/lib/User.php")),
             Some(String::new())
         );
         assert_eq!(
-            map.fqn_for_new_path(Path::new("/proj/lib/User.php")),
+            map.fqn_for_new_path(Path::new("/C:/proj/lib/User.php")),
             Some("User".to_string())
         );
     }
