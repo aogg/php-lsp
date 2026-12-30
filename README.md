@@ -1,5 +1,7 @@
 # php-lsp
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 > A high-performance PHP language server written in Rust.
 
 [![Build](https://github.com/jorgsowa/php-lsp/actions/workflows/release.yml/badge.svg)](https://github.com/jorgsowa/php-lsp/actions/workflows/release.yml)
@@ -56,10 +58,11 @@ For full installation options see **[Getting Started](https://jorgsowa.github.io
 | Zed | `lsp` block in `~/.config/zed/settings.json` |
 | Cursor | Settings → Features → Language Servers |
 | PhpStorm | [php-lsp](https://plugins.jetbrains.com/plugin/31223-php-lsp) plugin ([source](https://github.com/jorgsowa/php-lsp-phpstorm-plugin)) |
+| OpenIDEA | `languages/php.toml` `[[language-servers]]` — see the [OpenIDEA guide](docs/openidea.md) ([简体中文](docs/openidea.zh-CN.md)) |
 | Claude Code | `claude plugin marketplace add https://github.com/jorgsowa/claude-php-lsp-plugin` then `claude plugin install php-lsp` |
 | OpenCode | `lsp` block in `opencode.json` |
 
-Config snippets for every editor: **[Editors & AI Clients](https://jorgsowa.github.io/php-lsp/editors/)**
+Config snippets for every editor: **[Editors & AI Clients](https://jorgsowa.github.io/php-lsp/editors/)**. For OpenIDEA installation see [docs/openidea.md](docs/openidea.md) ([简体中文](docs/openidea.zh-CN.md)).
 
 ---
 
