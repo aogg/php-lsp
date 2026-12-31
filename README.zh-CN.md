@@ -67,6 +67,8 @@ php-lsp --version
 
 各编辑器的配置片段：**[编辑器与 AI 客户端](https://jorgsowa.github.io/php-lsp/editors/)**。OpenIDEA 的安装配置参见 [docs/openidea.zh-CN.md](docs/openidea.zh-CN.md)（[English](docs/openidea.md)）。
 
+跳转定义的常见写法与近期修复记录：参见 [docs/navigation.zh-CN.md](docs/navigation.zh-CN.md)（[English](docs/navigation.md)）。
+
 ---
 
 ## 配置

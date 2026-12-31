@@ -64,6 +64,8 @@ For full installation options see **[Getting Started](https://jorgsowa.github.io
 
 Config snippets for every editor: **[Editors & AI Clients](https://jorgsowa.github.io/php-lsp/editors/)**. For OpenIDEA installation see [docs/openidea.md](docs/openidea.md) ([简体中文](docs/openidea.zh-CN.md)).
 
+Navigation patterns & recently fixed go-to-definition issues: [docs/navigation.md](docs/navigation.md) ([简体中文](docs/navigation.zh-CN.md)).
+
 ---
 
 ## Configuration
